@@ -100,6 +100,13 @@ def _redact(entry: object) -> object:
 
     If *entry* is a dict, ``client_id`` and ``client_secret`` values are
     replaced with ``'***'``.  All other types are returned unchanged.
+
+    Note: ``client_id`` is intentionally masked in **logs** here, yet it is
+    also published into the output **data** as ``cabinet_id`` (see
+    ``_resolve_cabinet_id``).  This is not a contradiction — logs and data are
+    separate channels, and ``client_id`` is the public half of the OAuth2 pair
+    (only ``client_secret`` is a true secret).  Do not "fix" this by unmasking
+    logs.
     """
     if not isinstance(entry, dict):
         return entry
@@ -328,28 +335,28 @@ class AvitoHook(BaseHook):
     # Helpers
     # ------------------------------------------------------------------
 
-    def _resolve_cabinet_id(self) -> str:
-        """Resolve the cabinet id for the calls being exported.
+    def _ensure_credentials(self) -> tuple[str, str]:
+        """Return cached ``(client_id, client_secret)``, reading the connection once.
 
-        Returns the account's ``client_id`` — the real OAuth2 identifier of the
-        cabinet — obtained from :meth:`_get_credentials`.  Works identically for
-        the single and multi-account forms (``account_id`` is already applied as
-        the account selector inside ``_get_credentials``).
-
-        Reuses the ``self._credentials`` cache shared with
-        :meth:`_request_calls_page`, so the connection is read only once per
-        ``get_calls``.  The value is coerced with ``str(...)`` to guarantee a
-        string even if a non-string ``client_id`` was placed in the connection
-        ``extra``.
-
-        No try/except: a missing/invalid credential makes ``_get_credentials``
-        raise, which aborts the export.  The return type is ``str`` (not
-        ``str | None``) — ``cabinet_id`` is never null, so records are never
-        emitted without established provenance.
+        Lazy-init: ``_get_credentials`` is invoked at most once per hook
+        instance.  Shared by ``_resolve_cabinet_id`` and ``_request_calls_page``
+        so both see the same single connection read.
         """
         if self._credentials is None:
             self._credentials = self._get_credentials()
-        return str(self._credentials[0])
+        return self._credentials
+
+    def _resolve_cabinet_id(self) -> str:
+        """Return the cabinet id — the account's ``client_id`` (a real OAuth2
+        identifier), coerced to ``str``.
+
+        Same for single and multi-account forms (the ``account_id`` selector is
+        applied inside ``_get_credentials``).  Uses the shared credential cache,
+        so the connection is read once per ``get_calls``.  Never null: a
+        missing/invalid credential makes ``_get_credentials`` raise and aborts
+        the export.
+        """
+        return str(self._ensure_credentials()[0])
 
     def _map_record(self, raw: dict, cabinet_id: str | None) -> dict:
         """Map a raw CallV2 dict to the canonical 18-field output dict.
@@ -401,9 +408,7 @@ class AvitoHook(BaseHook):
         fresh token, and retries the request exactly once.  If the retry also
         returns 401 an ``AirflowException`` is raised.
         """
-        if self._credentials is None:
-            self._credentials = self._get_credentials()
-        client_id, client_secret = self._credentials
+        client_id, client_secret = self._ensure_credentials()
 
         token = self._get_token(client_id, client_secret)
         try:

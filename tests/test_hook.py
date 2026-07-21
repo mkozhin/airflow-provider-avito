@@ -517,6 +517,35 @@ class TestGetCalls:
 
         assert result[0]["cabinet_id"] == "single_cid"
 
+    def test_cabinet_id_from_multi_form_client_id(self):
+        """Multi-account form, real _get_credentials: cabinet_id is the selected
+        account's client_id and the first key of each record."""
+        hook = AvitoHook(avito_conn_id="avito_test", account_id="acc2")
+        conn = Connection(
+            conn_id="avito_test",
+            conn_type="http",
+            extra=json.dumps(
+                {
+                    "accounts": [
+                        {"id": "acc1", "client_id": "c1", "client_secret": "s1"},
+                        {"id": "acc2", "client_id": "c2", "client_secret": "s2"},
+                    ]
+                }
+            ),
+        )
+        hook.get_connection = MagicMock(return_value=conn)
+        hook._token = "tok"
+        page1 = {"calls": [_sample_call(1, "2026-06-09T10:00:00+03:00")], "error": None}
+        page2 = {"calls": [], "error": None}
+
+        with patch.object(hook, "_make_request", side_effect=[page1, page2]):
+            with patch("time.sleep"):
+                result = hook.get_calls("2026-06-09", "2026-06-09")
+
+        assert len(result) == 1
+        assert result[0]["cabinet_id"] == "c2"
+        assert tuple(result[0].keys())[0] == "cabinet_id"
+
     def test_connection_read_once_shared_cache(self):
         """_resolve_cabinet_id and the real _request_calls_page share
         self._credentials → _get_credentials is invoked exactly once per

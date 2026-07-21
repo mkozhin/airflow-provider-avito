@@ -136,7 +136,11 @@ def test_operator_json_output(tmp_path):
 
 
 def test_operator_json_cabinet_id_null(tmp_path):
-    """cabinet_id=None must be written as JSON null and stay the first key."""
+    """cabinet_id=None must be written as JSON null and stay the first key.
+
+    Tests the operator's writer/serializer in isolation. The hook no longer
+    emits None for cabinet_id, but the serializer must still handle None.
+    """
     op = _make_operator(base_dir=str(tmp_path), output_format="json")
     record = _make_record("2026-06-01", 1, cabinet_id=None)
 
@@ -174,7 +178,11 @@ def test_operator_csv_output(tmp_path):
 
 
 def test_operator_csv_cabinet_id_none_empty(tmp_path):
-    """cabinet_id=None must appear as an empty string in the first CSV column."""
+    """cabinet_id=None must appear as an empty string in the first CSV column.
+
+    Tests the operator's writer/serializer in isolation. The hook no longer
+    emits None for cabinet_id, but the serializer must still handle None.
+    """
     op = _make_operator(base_dir=str(tmp_path), output_format="csv")
     record = _make_record("2026-06-01", 1, cabinet_id=None)
 
