@@ -264,7 +264,8 @@ def test_operator_drops_records_with_date_none(tmp_path):
     """Records where date is None (no startTime) must be silently skipped."""
     op = _make_operator(base_dir=str(tmp_path))
     records = [
-        {"id": 1, "date": None, "buyer_phone": None, "seller_phone": None,
+        {"cabinet_id": None,
+         "id": 1, "date": None, "buyer_phone": None, "seller_phone": None,
          "virtual_phone": None, "create_time": None, "start_time": None,
          "duration": None, "waiting_duration": None, "price": None,
          "price_rub": None, "status_id": None, "status": None, "item_id": None,

@@ -426,6 +426,9 @@ class AvitoHook(BaseHook):
 
         Auth-lifecycle (credential caching, token refresh on 401) is fully
         delegated to :meth:`_request_calls_page`.
+
+        The cabinet_id is resolved once (via :meth:`_resolve_cabinet_id`) before
+        the loop and stamped onto every record.
         """
         cabinet_id = self._resolve_cabinet_id()
         datetime_from = date_from + "T00:00:00+03:00"
