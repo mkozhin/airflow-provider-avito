@@ -101,12 +101,9 @@ def _redact(entry: object) -> object:
     If *entry* is a dict, ``client_id`` and ``client_secret`` values are
     replaced with ``'***'``.  All other types are returned unchanged.
 
-    Note: ``client_id`` is intentionally masked in **logs** here, yet it is
-    also published into the output **data** as ``cabinet_id`` (see
-    ``_resolve_cabinet_id``).  This is not a contradiction — logs and data are
-    separate channels, and ``client_id`` is the public half of the OAuth2 pair
-    (only ``client_secret`` is a true secret).  Do not "fix" this by unmasking
-    logs.
+    Note: ``client_id`` is masked here in logs but is published as data
+    (``cabinet_id``) because it is the public half of the OAuth2 pair; only
+    ``client_secret`` is secret.
     """
     if not isinstance(entry, dict):
         return entry
@@ -347,9 +344,9 @@ class AvitoHook(BaseHook):
         return self._credentials
 
     def _resolve_cabinet_id(self) -> str:
-        """Return the cabinet id — the account's ``client_id`` (a real OAuth2
-        identifier), coerced to ``str``.
+        """Return the cabinet id, coerced to ``str``.
 
+        The cabinet id is the account's ``client_id`` (a real OAuth2 identifier).
         Same for single and multi-account forms (the ``account_id`` selector is
         applied inside ``_get_credentials``).  Uses the shared credential cache,
         so the connection is read once per ``get_calls``.  Never null: a
@@ -400,8 +397,8 @@ class AvitoHook(BaseHook):
     def _request_calls_page(self, offset: int, datetime_from: str) -> dict:
         """Fetch one page from callsByTime, owning the full auth-lifecycle.
 
-        Lazily caches credentials (``_get_credentials`` is called at most once
-        per hook instance regardless of how many pages are fetched).  Caches the
+        Obtains the cached credentials via ``_ensure_credentials`` (delegating
+        the single connection read and its caching to that helper).  Caches the
         OAuth token via ``_get_token``.
 
         On HTTP 401 (``_AvitoAuthError``): resets ``self._token``, fetches a
