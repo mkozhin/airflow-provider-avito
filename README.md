@@ -31,6 +31,8 @@ Only the **Extra** field is used for authentication. `login` and `password` are 
 }
 ```
 
+Set the connection's `login` to a cabinet identifier to populate each record's `cabinet_id` (otherwise it is `null`).
+
 ### Multiple accounts
 
 ```json

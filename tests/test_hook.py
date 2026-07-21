@@ -279,6 +279,13 @@ class TestMapRecord:
         assert record["is_arbitrage_available"] is True
         assert record["record_url"] == "https://example.com/record/1"
 
+    def test_cabinet_id_is_required_argument(self):
+        """cabinet_id has no default — locks the signature against a future
+        silent-provenance regression (a dropped get_calls wiring)."""
+        hook = _make_hook()
+        with pytest.raises(TypeError):
+            hook._map_record(_sample_call())
+
     def test_status_map_all_values(self):
         hook = _make_hook()
         expected = {
@@ -516,6 +523,25 @@ class TestGetCalls:
                 result = hook.get_calls("2026-06-09", "2026-06-09")
 
         assert result[0]["cabinet_id"] == "cabinet_login"
+
+    def test_cabinet_id_none_from_missing_login(self):
+        """Single form without login → cabinet_id is None in the emitted record."""
+        hook = _make_hook_with_token()
+        conn = Connection(
+            conn_id="avito_test",
+            conn_type="http",
+            extra=json.dumps({"client_id": "cid", "client_secret": "csec"}),
+        )
+        hook.get_connection = MagicMock(return_value=conn)
+        page1 = {"calls": [_sample_call(1, "2026-06-09T10:00:00+03:00")], "error": None}
+        page2 = {"calls": [], "error": None}
+
+        with patch.object(hook, "_request_calls_page", side_effect=[page1, page2]):
+            with patch("time.sleep"):
+                result = hook.get_calls("2026-06-09", "2026-06-09")
+
+        assert result[0]["cabinet_id"] is None
+        assert tuple(result[0].keys())[0] == "cabinet_id"
 
     def test_resolve_cabinet_id_called_once(self):
         """_resolve_cabinet_id is invoked exactly once per get_calls (not per record)."""
