@@ -23,7 +23,7 @@
 
 ## Development Approach
 - **testing approach**: Regular (сначала код, затем тесты в той же задаче)
-- **ВНИМАНИЕ (разворот задокументированного контракта):** сейчас README (стр. 23 EN/RU) заявляет «`login` и `password` игнорируются». Мы **осознанно** начинаем читать `conn.login` для `cabinet_id` в одиночной форме. `login` по-прежнему **не** участвует в аутентификации (учётки только из `extra`) — но перестаёт быть «полностью игнорируемым». Строка 23 в обоих README обязательно обновляется (Task 4).
+- **ВНИМАНИЕ (разворот задокументированного контракта):** сейчас README (стр. 23 EN/RU) заявляет «`login` и `password` игнорируются». Мы **осознанно** начинаем читать `conn.login` для `cabinet_id` в одиночной форме. `login` по-прежнему **не** участвует в аутентификации (учётки только из `extra`) — но перестаёт быть «полностью игнорируемым». Строка 23 в обоих README обязательно обновляется (Task 5).
 - complete each task fully before moving to the next
 - make small, focused changes
 - **CRITICAL: каждая задача ОБЯЗАНА включать новые/обновлённые тесты** для изменений кода в этой задаче
@@ -37,8 +37,10 @@
   - `cabinet_id` присутствует первым ключом в `_map_record`.
   - `CALL_FIELDS` содержит 18 полей, `cabinet_id` — первый.
   - Разрешение `cabinet_id`: `account_id` задан → его значение; `account_id=None` + `login` задан → `login`; `account_id=None` + `login` пуст → `None`.
-  - Оператор пишет `cabinet_id` в JSON и в CSV (первая колонка).
-  - `BQ_SCHEMA` в примере содержит 18 полей, первый — `cabinet_id`.
+  - **Error-path**: `account_id=None` и `get_connection` бросает исключение → оно пробрасывается (выгрузка прерывается), а не превращается в `None`.
+  - **Интеграция**: `get_calls` с замоканным `_request_calls_page` кладёт корректный `cabinet_id` в итоговую запись (первым ключом) и вызывает `_resolve_cabinet_id` один раз.
+  - Оператор пишет `cabinet_id` в JSON и в CSV (первая колонка); отдельно проверяется JSON-случай `cabinet_id=null`.
+  - `BQ_SCHEMA` в примере: 18 полей, первый элемент полностью равен `{"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}`.
 - **e2e tests**: в проекте нет UI/Playwright e2e — не применимо.
 - Команда тестов: `pytest` (см. Task проверки).
 
@@ -50,18 +52,19 @@
 
 ## Solution Overview
 - `cabinet_id` становится 18-м полем модели звонка и первым по порядку в `CALL_FIELDS`.
-- Значение разрешается **один раз на инстанс хука** в `get_calls` (не per-record, чтобы не читать connection на каждую запись) и передаётся в `_map_record` параметром с дефолтом `None`.
-- `_map_record(self, raw, cabinet_id=None)` кладёт `cabinet_id` первым ключом. Дефолт `None` сохраняет совместимость с прямым вызовом `_map_record(raw)` в тесте, который создаёт хук через `__new__`.
+- Значение разрешается **один раз на вызов `get_calls`** (не per-record, чтобы не читать connection на каждую запись) и передаётся в `_map_record` обязательным параметром.
+- `_map_record(self, raw, cabinet_id)` кладёт `cabinet_id` первым ключом. Аргумент **обязательный** (без дефолта) — контракт остаётся строгим, а пропущенная проводка из `get_calls` не маскируется. Существующие тесты, дёргающие `_map_record` напрямую (через `AvitoHook.__new__`), обновляются так, чтобы явно передавать значение (`None` или конкретный id).
 - Разрешение значения: helper `_resolve_cabinet_id()`:
-  - `self.account_id is not None` → вернуть `self.account_id`;
-  - иначе прочитать connection и вернуть `conn.login or None` (best-effort, при ошибке → `None`).
+  - `self.account_id is not None` → вернуть `self.account_id` (connection не читается);
+  - иначе прочитать connection и вернуть `conn.login or None` (пустой/отсутствующий `login` → `None` — это штатный случай, а не ошибка).
+  - **Error policy:** исключение при чтении connection **НЕ** глушится — оно пробрасывается и прерывает выгрузку. Catch-all по образцу `get_accounts` здесь неприменим: тот catch-all существует ради безопасного импорта DAG (зафиксировано отдельной error policy в `CONTEXT.md`), а здесь молчаливый `None` вернул бы записи без установленного происхождения — ровно ту проблему, которую поле призвано решить.
 - Оператор (`operators/calls.py`) не меняется: `_CSV_FIELDS` и JSON-запись получают новое поле автоматически из `CALL_FIELDS`.
 
 ## Technical Details
 - `CALL_FIELDS`: вставить `"cabinet_id"` первым элементом кортежа (перед `"id"`). Итого 18 полей.
-- `_map_record`: сменить сигнатуру на `def _map_record(self, raw: dict, cabinet_id: str | None = None) -> dict:`; в возвращаемом dict `"cabinet_id": cabinet_id` — **первым** ключом, далее без изменений.
-- `_resolve_cabinet_id(self) -> str | None`: приоритет `self.account_id`, затем `conn.login`, затем `None`. Обёрнут в try/except (по образцу `get_accounts`), при исключении → `None`.
-- `get_calls`: в начале вычислить `cabinet_id = self._resolve_cabinet_id()`; в цикле вызывать `self._map_record(raw, cabinet_id)`.
+- `_map_record`: сменить сигнатуру на `def _map_record(self, raw: dict, cabinet_id: str | None) -> dict:` (аргумент обязательный, без дефолта); в возвращаемом dict `"cabinet_id": cabinet_id` — **первым** ключом, далее без изменений.
+- `_resolve_cabinet_id(self) -> str | None`: приоритет `self.account_id`; иначе `conn = self.get_connection(self.avito_conn_id)` и `return conn.login or None`. **Без** try/except — исключение чтения connection пробрасывается наружу.
+- `get_calls`: в начале (один раз на вызов метода) вычислить `cabinet_id = self._resolve_cabinet_id()`; в цикле вызывать `self._map_record(raw, cabinet_id)`.
 - Значение `cabinet_id` пишется как есть (без санитайза), симметрично тому, как `account_id`/`login` заданы пользователем.
 - Формат вывода: в JSON `null` при отсутствии; в CSV — пустая строка (стандартное поведение `csv.DictWriter` для `None`).
 - `BQ_SCHEMA` (пример): добавить `{"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}` первым.
@@ -73,7 +76,7 @@
 
 ## Implementation Steps
 
-### Task 1: Добавить `cabinet_id` в `CALL_FIELDS` и `_map_record`, разрешение значения в хуке
+### Task 1: Добавить `cabinet_id` в `CALL_FIELDS` и `_map_record` (схема и mapping)
 
 **Files:**
 - Modify: `airflow_provider_avito/hooks/avito.py`
@@ -81,27 +84,39 @@
 - Modify: `tests/test_hook.py`
 
 - [ ] в `CALL_FIELDS` добавить `"cabinet_id"` первым элементом (перед `"id"`); обновить комментарий над `CALL_FIELDS` (`avito.py:18-22`), где упоминается модель записи
-- [ ] изменить сигнатуру `_map_record` на `(self, raw, cabinet_id: str | None = None)` и добавить `"cabinet_id": cabinet_id` первым ключом возвращаемого dict; обновить docstring `_map_record` (`avito.py:328`) «17-field» → «18-field»
-- [ ] добавить метод `_resolve_cabinet_id(self) -> str | None`: `self.account_id` → иначе `conn.login or None` → при исключении `None` (try/except, best-effort)
-- [ ] в `get_calls` вычислить `cabinet_id = self._resolve_cabinet_id()` до цикла и передавать его в `self._map_record(raw, cabinet_id)`
-- [ ] обновить `test_csv_fields_match_mapped_record` (`tests/test_operator.py`): убедиться, что `tuple(record.keys()) == CALL_FIELDS` c `cabinet_id` первым; добавить кейс `_map_record(raw, "acc1")` → `record["cabinet_id"] == "acc1"`
-- [ ] **обновить существующий `test_full_record_17_fields` (`tests/test_hook.py:248`)**: переименовать в `test_full_record_18_fields`, сменить `assert len(record) == 17` → `== 18`, добавить проверку `record["cabinet_id"]` (для `_make_hook()` без `account_id` → `None`, т.к. в extra нет `login`)
-- [ ] добавить в `tests/test_hook.py` тесты `_resolve_cabinet_id`: `account_id` задан → его значение; `account_id=None` + `login` в connection → `login`; `account_id=None` + пустой/отсутствующий `login` → `None`
+- [ ] изменить сигнатуру `_map_record` на `(self, raw, cabinet_id: str | None)` (аргумент **обязательный**, без дефолта) и добавить `"cabinet_id": cabinet_id` первым ключом возвращаемого dict; обновить docstring `_map_record` (`avito.py:328`) «17-field» → «18-field»
+- [ ] обновить `test_csv_fields_match_mapped_record` (`tests/test_operator.py`): вызывать `_map_record(raw, None)` явно, проверить `tuple(record.keys()) == CALL_FIELDS` c `cabinet_id` первым; добавить кейс `_map_record(raw, "acc1")` → `record["cabinet_id"] == "acc1"`
+- [ ] **обновить существующий `test_full_record_17_fields` (`tests/test_hook.py:248`)**: переименовать в `test_full_record_18_fields`, вызывать `_map_record(raw, None)` явно, сменить `assert len(record) == 17` → `== 18`, добавить проверку `record["cabinet_id"] is None`
 - [ ] добавить тест, что `CALL_FIELDS[0] == "cabinet_id"` и `len(CALL_FIELDS) == 18`
 - [ ] запустить тесты — должны пройти до следующей задачи
 
-### Task 2: Проверить сквозную запись `cabinet_id` в JSON и CSV оператором
+### Task 2: Разрешение `cabinet_id` (`_resolve_cabinet_id`) и проводка в `get_calls`
+
+**Files:**
+- Modify: `airflow_provider_avito/hooks/avito.py`
+- Modify: `tests/test_hook.py`
+
+- [ ] добавить метод `_resolve_cabinet_id(self) -> str | None`: если `self.account_id is not None` → вернуть его; иначе `conn = self.get_connection(self.avito_conn_id)` и `return conn.login or None`. **Без** try/except — исключение чтения connection пробрасывается
+- [ ] в `get_calls` вычислить `cabinet_id = self._resolve_cabinet_id()` до цикла и передавать его в `self._map_record(raw, cabinet_id)`
+- [ ] тесты `_resolve_cabinet_id` (`tests/test_hook.py`): `account_id` задан → его значение (connection не читается); `account_id=None` + `login` в connection → `login`; `account_id=None` + пустой/отсутствующий `login` → `None`
+- [ ] **error-path тест**: `account_id=None`, `get_connection` бросает исключение → `_resolve_cabinet_id`/`get_calls` пробрасывают его (например, `pytest.raises`), а не возвращают `None`
+- [ ] **интеграционный тест `get_calls`**: замокать `_request_calls_page` так, чтобы вернулась страница с одним звонком; проверить, что в итоговой записи `cabinet_id` соответствует `account_id`/`login`, стоит первым ключом, и что `_resolve_cabinet_id` вызван один раз (не per-record)
+- [ ] запустить тесты — должны пройти до следующей задачи
+
+### Task 3: Сквозная запись `cabinet_id` в JSON и CSV оператором
 
 **Files:**
 - Modify: `tests/test_operator.py`
 
 - [ ] проверить, что `operators/calls.py` не требует правок (колонка `cabinet_id` приходит из `_CSV_FIELDS = list(CALL_FIELDS)`)
+- [ ] обновить тестовый helper `_make_record` (`tests/test_operator.py:35`), чтобы он эмитил `cabinet_id` первым ключом (или строить записи явно как `{"cabinet_id": ..., **_make_record(...)}`) — иначе проверка «`cabinet_id` первым» шла бы против записи, где поля нет
 - [ ] добавить/расширить тест JSON-вывода: запись содержит `cabinet_id` (первым) с ожидаемым значением при заданном `account_id`
+- [ ] добавить JSON-тест для `cabinet_id=None`: в файле поле присутствует как `null` (первым ключом)
 - [ ] добавить/расширить тест CSV-вывода: заголовок начинается с `cabinet_id`, значение попадает в первую колонку; при `None` — пустая строка
 - [ ] проверить, что при `add_snapshot_ts=True` `snapshot_ts` по-прежнему добавляется в конец JSON, а `cabinet_id` остаётся первым
 - [ ] запустить тесты — должны пройти до следующей задачи
 
-### Task 3: Обновить пример DAG (`BQ_SCHEMA`) и его тест
+### Task 4: Обновить пример DAG (`BQ_SCHEMA`) и его тест
 
 **Files:**
 - Modify: `examples/bq_and_s3_multi_account_dag.py`
@@ -109,10 +124,10 @@
 
 - [ ] добавить в `BQ_SCHEMA` поле `{"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}` первым элементом
 - [ ] обновить комментарий «17 fields» → «18 fields» в `examples/bq_and_s3_multi_account_dag.py`
-- [ ] переименовать/обновить `test_bq_schema_has_17_fields` → проверка на 18 полей и что первое поле — `cabinet_id`
+- [ ] обновить `test_bq_schema_has_17_fields` (`tests/test_example_dag_multi_account.py`): проверка на 18 полей И полное совпадение первого элемента `BQ_SCHEMA[0] == {"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}` (а не только имя)
 - [ ] запустить тесты — должны пройти до следующей задачи
 
-### Task 4: Обновить документацию и CHANGELOG
+### Task 5: Обновить документацию и CHANGELOG
 
 **Files:**
 - Modify: `README.md`
@@ -126,19 +141,23 @@
 - [ ] `README.md:23`: обновить «Only the **Extra** field is used. `login` and `password` are ignored.» — уточнить, что `login` для аутентификации не используется, но читается как `cabinet_id` в одиночной форме; `password` по-прежнему игнорируется
 - [ ] `README_RU.md:89`: «17 полей» → «18 полей»; строка 91-107: добавить `cabinet_id` первой строкой таблицы; строка 111: «18-е поле» → «19-е поле»; строка 23: аналогично EN обновить формулировку про `login`
 - [ ] `CONTEXT.md`: обновить упоминания «17» → «18» (строки про `Call` и `CALL_FIELDS`), добавить `cabinet_id` в описание модели
+- [ ] `CONTEXT.md`: добавить строку `_resolve_cabinet_id` в таблицу «Error policies» (стр. 56-60) с политикой «читает connection; исключения пробрасываются — молчаливый `None` нарушил бы установление происхождения записи» (контраст к catch-all у `get_accounts`)
 - [ ] `CHANGELOG.md`: добавить секцию `## [0.3.0] - Unreleased` с записью в `### Added` про `cabinet_id` (поле добавлено первым; изменение порядка/числа полей — учесть потребителям схем; в single-форме теперь читается `conn.login`). **Не трогать** историческую строку `CHANGELOG.md:16` про «17 полей» (описывает состояние 0.2.1)
-- [ ] тесты кода не затрагиваются; убедиться, что нет автотестов, проверяющих текст README/CHANGELOG (grep) — при наличии обновить
+- [ ] проверить, нет ли автотестов, проверяющих текст README/CHANGELOG (grep) — при наличии обновить
+- [ ] это документационная задача без изменений кода — новых code-тестов нет; для регресс-гейта запустить `pytest` (должен остаться зелёным)
 
-### Task 5: Verify acceptance criteria
-- [ ] проверить, что все требования из Overview реализованы (JSON+CSV, `cabinet_id` первым, приоритет `account_id`→`login`→null)
-- [ ] проверить краевые случаи: single-форма с `login`, single-форма без `login`, мультиаккаунтная форма
+### Task 6: Verify acceptance criteria
+*Задача проверки — новых тестов не пишет; прогоняет существующие и сверяет критерии.*
+- [ ] проверить, что все требования из Overview реализованы (JSON+CSV, `cabinet_id` первым, приоритет `account_id`→`login`→null, ошибка connection прерывает выгрузку)
+- [ ] проверить краевые случаи: single-форма с `login`, single-форма без `login`, мультиаккаунтная форма, недоступный connection
 - [ ] запустить полный набор тестов: `pytest`
 - [ ] e2e тестов в проекте нет — пропустить
-- [ ] проверить, что нигде не осталось зашитого «17» применительно к числу полей (`grep -rn "17" --include=*.py --include=*.md`). **Ложные срабатывания игнорировать**: `CHANGELOG.md:16` (историческая запись 0.2.1) остаётся «17»; прочие числовые «17» вне контекста числа полей не трогать
+- [ ] проверить, что не осталось зашитого «17» применительно к **числу полей**. Искать по контекстным паттернам, а не голому `17` (иначе ловятся даты вроде `2026-06-17` и т.п.): `grep -rnE "17[ -](field|полей)|17-field|== ?17|has_17" --include=*.py --include=*.md . | grep -v "docs/plans/"`. Ожидаемо остаётся только историческая строка `CHANGELOG.md:16` (состояние 0.2.1) — её не трогать
 
-### Task 6: [Final] Обновить документацию проекта и завершить план
+### Task 7: [Final] Финальная сверка и завершение плана
+*Финальная задача — новых code-тестов нет.*
 - [ ] финально сверить README.md / README_RU.md / CONTEXT.md
-- [ ] обновить CLAUDE.md, если появились новые паттерны (вероятно, не требуется)
+- [ ] `CLAUDE.md` в проекте нет — **не создавать** (никаких новых паттернов, требующих его, не вводится)
 - [ ] переместить этот план в `docs/plans/completed/`
 
 ## Post-Completion
@@ -149,4 +168,4 @@
 
 **External system updates** (если применимо):
 - у потребителей: обновить схемы приёмников (BQ-таблицы и т.п.) — добавить колонку `cabinet_id`, учесть, что она первая; существующие CSV-парсеры, завязанные на порядок колонок, требуют пересмотра.
-- принять решение о номере версии и релизе (предложено `0.3.0`).
+- версия зафиксирована планом как `0.3.0` (minor bump: additive + смена порядка/числа полей); внешнее действие — проставить git-тег и выпустить релиз.
