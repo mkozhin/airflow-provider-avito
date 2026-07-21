@@ -148,11 +148,11 @@
 
 ### Task 6: Verify acceptance criteria
 *Задача проверки — новых тестов не пишет; прогоняет существующие и сверяет критерии.*
-- [ ] проверить, что все требования из Overview реализованы (JSON+CSV, `cabinet_id` первым, приоритет `account_id`→`login`→null, ошибка connection прерывает выгрузку)
-- [ ] проверить краевые случаи: single-форма с `login`, single-форма без `login`, мультиаккаунтная форма, недоступный connection
-- [ ] запустить полный набор тестов: `pytest`
-- [ ] e2e тестов в проекте нет — пропустить
-- [ ] проверить, что не осталось зашитого «17» применительно к **числу полей**. Искать по контекстным паттернам, а не голому `17` (иначе ловятся даты вроде `2026-06-17` и т.п.): `grep -rnE "17[ -](field|полей)|17-field|== ?17|has_17" --include=*.py --include=*.md . | grep -v "docs/plans/"`. Ожидаемо остаётся только историческая строка `CHANGELOG.md:16` (состояние 0.2.1) — её не трогать
+- [x] проверить, что все требования из Overview реализованы (JSON+CSV, `cabinet_id` первым, приоритет `account_id`→`login`→null, ошибка connection прерывает выгрузку) — verified in `hooks/avito.py`: `CALL_FIELDS[0]=="cabinet_id"` (18 полей), `_map_record` кладёт `cabinet_id` первым ключом, `_resolve_cabinet_id` (account_id→conn.login→None, без try/except → ошибка пробрасывается), `get_calls` резолвит один раз до цикла; JSON/CSV наследуют колонку через `_CSV_FIELDS=list(CALL_FIELDS)`
+- [x] проверить краевые случаи: single-форма с `login`, single-форма без `login`, мультиаккаунтная форма, недоступный connection — покрыто тестами `tests/test_hook.py`: `test_login_used_when_account_id_none`, `test_none_when_account_id_none_and_login_absent`/`_empty`, `test_account_id_takes_priority_without_reading_connection`, error-path `pytest.raises(AirflowNotFoundException)` в `_resolve_cabinet_id` и `get_calls`
+- [x] запустить полный набор тестов: `pytest` — 89 passed (`airflow-provider-cian/.venv` python 3.10.20)
+- [x] e2e тестов в проекте нет — пропущено (UI/Playwright отсутствуют)
+- [x] проверить, что не осталось зашитого «17» применительно к **числу полей** — grep вернул единственное совпадение `CHANGELOG.md:22` (историческая запись внутри секции `## [0.2.1]`, описывает состояние 0.2.1); строка сместилась с :16 на :22 из-за новой секции 0.3.0. Других stray «17» нет
 
 ### Task 7: [Final] Финальная сверка и завершение плана
 *Финальная задача — новых code-тестов нет.*
