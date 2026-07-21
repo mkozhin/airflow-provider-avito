@@ -115,10 +115,11 @@ class TestMultiAccountDagImport:
         mod = _import_dag_module([])
         assert mod.avito_to_bq_and_s3_multi_account is not None
 
-    def test_bq_schema_has_17_fields(self):
-        """BQ_SCHEMA must contain exactly 17 fields."""
+    def test_bq_schema_has_18_fields(self):
+        """BQ_SCHEMA must contain exactly 18 fields with cabinet_id first."""
         mod = _import_dag_module([])
-        assert len(mod.BQ_SCHEMA) == 17
+        assert len(mod.BQ_SCHEMA) == 18
+        assert mod.BQ_SCHEMA[0] == {"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}
 
 
 class TestMultiAccountDagTaskGroups:

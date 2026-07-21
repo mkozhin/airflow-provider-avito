@@ -59,8 +59,9 @@ from airflow.providers.google.cloud.transfers.local_to_gcs import LocalFilesyste
 from airflow_provider_avito.hooks.avito import Account, get_accounts
 from airflow_provider_avito.operators.calls import AvitoCallsOperator
 
-# BQ schema — 17 fields matching AvitoHook._map_record output.
+# BQ schema — 18 fields matching AvitoHook._map_record output.
 BQ_SCHEMA = [
+    {"name": "cabinet_id",             "type": "STRING",    "mode": "NULLABLE"},
     {"name": "id",                     "type": "STRING",    "mode": "NULLABLE"},
     {"name": "buyer_phone",            "type": "STRING",    "mode": "NULLABLE"},
     {"name": "seller_phone",           "type": "STRING",    "mode": "NULLABLE"},

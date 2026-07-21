@@ -122,10 +122,10 @@
 - Modify: `examples/bq_and_s3_multi_account_dag.py`
 - Modify: `tests/test_example_dag_multi_account.py`
 
-- [ ] добавить в `BQ_SCHEMA` поле `{"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}` первым элементом
-- [ ] обновить комментарий «17 fields» → «18 fields» в `examples/bq_and_s3_multi_account_dag.py`
-- [ ] обновить `test_bq_schema_has_17_fields` (`tests/test_example_dag_multi_account.py`): проверка на 18 полей И полное совпадение первого элемента `BQ_SCHEMA[0] == {"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}` (а не только имя)
-- [ ] запустить тесты — должны пройти до следующей задачи
+- [x] добавить в `BQ_SCHEMA` поле `{"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}` первым элементом
+- [x] обновить комментарий «17 fields» → «18 fields» в `examples/bq_and_s3_multi_account_dag.py`
+- [x] обновить `test_bq_schema_has_17_fields` (`tests/test_example_dag_multi_account.py`): проверка на 18 полей И полное совпадение первого элемента `BQ_SCHEMA[0] == {"name": "cabinet_id", "type": "STRING", "mode": "NULLABLE"}` (а не только имя)
+- [x] запустить тесты — должны пройти до следующей задачи
 
 ### Task 5: Обновить документацию и CHANGELOG
 
