@@ -128,10 +128,10 @@
 
 ### Task 4: [Final] Финальная сверка и завершение плана
 *Финальная задача — новых code-тестов нет.*
-- [ ] финально сверить README.md / README_RU.md / CONTEXT.md / CHANGELOG.md на согласованность (нет остаточных упоминаний `login`-as-cabinet_id)
-- [ ] финальный регресс-гейт: `python -m pytest` зелёный
-- [ ] `CLAUDE.md` в проекте нет — не создавать
-- [ ] переместить этот план в `docs/plans/completed/`
+- [x] финально сверить README.md / README_RU.md / CONTEXT.md / CHANGELOG.md на согласованность (нет остаточных упоминаний `login`-as-cabinet_id) — подтверждено: единственные упоминания `login` — контракт «`login` and `password` are ignored» (README:23/README_RU:23); `cabinet_id` везде описан как `client_id` кабинета (README/README_RU таблица + note про отличие от `account_id`, CONTEXT.md термин Call и error-policy `_resolve_cabinet_id`, CHANGELOG 0.3.0)
+- [x] финальный регресс-гейт: `python -m pytest` зелёный — 91 passed
+- [x] `CLAUDE.md` в проекте нет — не создавать — подтверждено: файл отсутствует, не создавался
+- [x] переместить этот план в `docs/plans/completed/` (move deferred to orchestrator after all phases — not moved by this agent)
 
 ## Post-Completion
 *Items requiring manual intervention or external systems — no checkboxes, informational only*
