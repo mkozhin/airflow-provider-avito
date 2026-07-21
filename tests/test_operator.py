@@ -33,8 +33,9 @@ def _make_context(run_id: str = "manual__2026-06-01T00:00:00+00:00") -> dict:
     return {"run_id": run_id, "dag_run": SimpleNamespace(start_date=datetime(2026, 6, 1, 12, 0, 0))}
 
 
-def _make_record(date: str, call_id: int = 1) -> dict:
+def _make_record(date: str, call_id: int = 1, cabinet_id: str | None = "cab1") -> dict:
     return {
+        "cabinet_id": cabinet_id,
         "id": call_id,
         "buyer_phone": "+70000000001",
         "seller_phone": "+70000000002",
@@ -118,7 +119,7 @@ def test_operator_skip_empty_days(tmp_path):
 
 def test_operator_json_output(tmp_path):
     op = _make_operator(base_dir=str(tmp_path), output_format="json")
-    record = _make_record("2026-06-01", 1)
+    record = _make_record("2026-06-01", 1, cabinet_id="acc42")
 
     with patch.object(AvitoHook, "get_calls", return_value=[record]):
         result = op.execute(_make_context())
@@ -129,11 +130,30 @@ def test_operator_json_output(tmp_path):
     parsed = json.loads(lines[0])
     assert parsed["id"] == 1
     assert parsed["date"] == "2026-06-01"
+    # cabinet_id must be present and the very first key in the JSON object
+    assert next(iter(parsed)) == "cabinet_id"
+    assert parsed["cabinet_id"] == "acc42"
+
+
+def test_operator_json_cabinet_id_null(tmp_path):
+    """cabinet_id=None must be written as JSON null and stay the first key."""
+    op = _make_operator(base_dir=str(tmp_path), output_format="json")
+    record = _make_record("2026-06-01", 1, cabinet_id=None)
+
+    with patch.object(AvitoHook, "get_calls", return_value=[record]):
+        result = op.execute(_make_context())
+
+    path = result[0]["path"]
+    line = open(path, encoding="utf-8").readline()
+    parsed = json.loads(line)
+    assert next(iter(parsed)) == "cabinet_id"
+    assert parsed["cabinet_id"] is None
+    assert '"cabinet_id": null' in line
 
 
 def test_operator_csv_output(tmp_path):
     op = _make_operator(base_dir=str(tmp_path), output_format="csv")
-    record = _make_record("2026-06-01", 42)
+    record = _make_record("2026-06-01", 42, cabinet_id="acc42")
 
     with patch.object(AvitoHook, "get_calls", return_value=[record]):
         result = op.execute(_make_context())
@@ -148,6 +168,25 @@ def test_operator_csv_output(tmp_path):
     assert rows[0]["date"] == "2026-06-01"
     # Verify CSV headers match exactly — both content and order
     assert reader.fieldnames == _CSV_FIELDS
+    # cabinet_id must be the first column and carry the value
+    assert reader.fieldnames[0] == "cabinet_id"
+    assert rows[0]["cabinet_id"] == "acc42"
+
+
+def test_operator_csv_cabinet_id_none_empty(tmp_path):
+    """cabinet_id=None must appear as an empty string in the first CSV column."""
+    op = _make_operator(base_dir=str(tmp_path), output_format="csv")
+    record = _make_record("2026-06-01", 1, cabinet_id=None)
+
+    with patch.object(AvitoHook, "get_calls", return_value=[record]):
+        result = op.execute(_make_context())
+
+    path = result[0]["path"]
+    with open(path, encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    assert reader.fieldnames[0] == "cabinet_id"
+    assert rows[0]["cabinet_id"] == ""
 
 
 def test_operator_invalid_format():
@@ -270,6 +309,24 @@ def test_snapshot_ts_added_to_json_records(tmp_path):
     for line in lines:
         parsed = json.loads(line)
         assert parsed["snapshot_ts"] == "2026-06-01T12:00:00"
+
+
+def test_snapshot_ts_keeps_cabinet_id_first(tmp_path):
+    """With add_snapshot_ts=True, snapshot_ts is appended at the end while cabinet_id stays first."""
+    op = _make_operator(base_dir=str(tmp_path), output_format="json", add_snapshot_ts=True)
+    record = _make_record("2026-06-01", 1, cabinet_id="acc1")
+
+    with patch.object(AvitoHook, "get_calls", return_value=[record]):
+        result = op.execute(_make_context())
+
+    path = result[0]["path"]
+    with open(path, encoding="utf-8") as f:
+        parsed = json.loads(f.readline())
+    keys = list(parsed.keys())
+    assert keys[0] == "cabinet_id"
+    assert parsed["cabinet_id"] == "acc1"
+    assert keys[-1] == "snapshot_ts"
+    assert parsed["snapshot_ts"] == "2026-06-01T12:00:00"
 
 
 def test_snapshot_ts_in_result(tmp_path):
