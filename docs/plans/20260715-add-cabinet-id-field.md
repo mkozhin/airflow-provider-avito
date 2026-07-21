@@ -156,9 +156,9 @@
 
 ### Task 7: [Final] Финальная сверка и завершение плана
 *Финальная задача — новых code-тестов нет.*
-- [ ] финально сверить README.md / README_RU.md / CONTEXT.md
-- [ ] `CLAUDE.md` в проекте нет — **не создавать** (никаких новых паттернов, требующих его, не вводится)
-- [ ] переместить этот план в `docs/plans/completed/`
+- [x] финально сверить README.md / README_RU.md / CONTEXT.md — согласованы: оба README «18 fields / 18 полей», `cabinet_id` первой строкой таблицы, «19th field / 19-е поле» для `snapshot_ts`, строка 23 про `login`/`password` обновлена; CONTEXT.md — «18-field», `cabinet_id` первым, error-policy строка `_resolve_cabinet_id` присутствует. Правок не потребовалось
+- [x] `CLAUDE.md` в проекте нет — **не создавать** (никаких новых паттернов, требующих его, не вводится) — подтверждено: файл отсутствует, не создавался
+- [x] переместить этот план в `docs/plans/completed/` (move deferred to orchestrator after all phases — not moved by this agent)
 
 ## Post-Completion
 *Items requiring manual intervention or external systems — no checkboxes, informational only*
