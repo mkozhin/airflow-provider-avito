@@ -4,7 +4,7 @@
 
 | Term | Definition |
 |---|---|
-| **Call** (звонок) | A single CPA phone call record returned by the Avito `callsByTime` API. Canonical representation: 17-field dict produced by `AvitoHook._map_record`. |
+| **Call** (звонок) | A single CPA phone call record returned by the Avito `callsByTime` API. Canonical representation: 18-field dict produced by `AvitoHook._map_record`. First field is `cabinet_id` — provenance of the record (`account_id`, else connection `login`, else `None`). |
 | **Account / Cabinet** (кабинет) | An Avito advertiser account identified by a sanitised string id. Public identity only — no secrets. Represented by `Account(id)`. |
 | **connection.extra** | JSON stored in the Airflow connection's *Extra* field. Two valid shapes: *single-form* (top-level `client_id` / `client_secret`) and *multi-form* (`accounts: [{id, client_id, client_secret}, ...]`). |
 | **single-form** | `connection.extra` with top-level `client_id` / `client_secret` and no `accounts` key. Used when a single Avito account is sufficient. |
@@ -47,8 +47,8 @@ Private method that owns the full **auth-lifecycle** for one callsByTime page:
 `get_calls` delegates all auth concerns here; its loop is pure pagination.
 
 ### `CALL_FIELDS: tuple[str, ...]`
-Module-level constant in `hooks/avito.py`. Canonical ordered tuple of the 17
-call-record field names. Single source of truth shared across:
+Module-level constant in `hooks/avito.py`. Canonical ordered tuple of the 18
+call-record field names (`cabinet_id` first). Single source of truth shared across:
 - `AvitoHook._map_record` — keys of the returned dict follow this order.
 - `AvitoCallsOperator._CSV_FIELDS` — derived as `list(CALL_FIELDS)` so CSV
   column order matches exactly.
@@ -60,3 +60,4 @@ call-record field names. Single source of truth shared across:
 | `_get_credentials` | raise `AirflowException` with a message containing `'client_id'` (missing creds) or the `account_id` value (not found / missing) |
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |
 | `_request_calls_page` | raises `AirflowException` on second consecutive 401; other HTTP errors propagate from `_make_request` |
+| `_resolve_cabinet_id` | reads connection; exceptions propagate — a silent `None` would defeat provenance (contrast to `get_accounts` catch-all) |

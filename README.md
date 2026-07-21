@@ -20,7 +20,7 @@ Requires Python 3.10+ and `apache-airflow>=2.9.1`.
 
 Create an Airflow connection of type **HTTP** with `conn_id = avito_default` (or any name you pass to the operator).
 
-Only the **Extra** field is used. `login` and `password` are ignored.
+Only the **Extra** field is used for authentication. `login` and `password` are **not** used to authenticate. `password` is ignored entirely; `login`, however, is read as the record's `cabinet_id` in the single-account form (see [Output record schema](#output-record-schema)).
 
 ### Single account
 
@@ -86,10 +86,11 @@ WHERE toDateTime(snapshot_ts) = (
 
 ## Output record schema
 
-Each record contains 17 fields. The canonical ordered list of field names is also available as `CALL_FIELDS` (a `tuple[str, ...]` exported from `airflow_provider_avito.hooks.avito`) for use in downstream schema definitions or validation.
+Each record contains 18 fields. The canonical ordered list of field names is also available as `CALL_FIELDS` (a `tuple[str, ...]` exported from `airflow_provider_avito.hooks.avito`) for use in downstream schema definitions or validation.
 
 | Field | Type | Description |
 |---|---|---|
+| `cabinet_id` | str | Avito cabinet id (`account_id`, else connection `login`, else null) |
 | `id` | int | Call ID |
 | `buyer_phone` | str | Buyer phone |
 | `seller_phone` | str | Seller phone |
@@ -108,7 +109,7 @@ Each record contains 17 fields. The canonical ordered list of field names is als
 | `is_arbitrage_available` | bool | Whether arbitrage is available |
 | `record_url` | str | Call recording URL |
 
-When `add_snapshot_ts=True` and `output_format="json"`, an 18th field is added to every record:
+When `add_snapshot_ts=True` and `output_format="json"`, a 19th field is added to every record:
 
 | Field | Type | Description |
 |---|---|---|
