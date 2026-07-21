@@ -327,6 +327,23 @@ class AvitoHook(BaseHook):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _resolve_cabinet_id(self) -> str | None:
+        """Resolve the cabinet id for the calls being exported.
+
+        Priority: ``self.account_id`` (multi-account form) — returned as-is
+        without reading the connection.  Otherwise (single form) read the
+        connection and return ``conn.login or None`` (an empty/absent ``login``
+        is a normal case, not an error).
+
+        No try/except: a connection-read failure propagates and aborts the
+        export.  A silent ``None`` would emit records without established
+        provenance — exactly the problem ``cabinet_id`` exists to solve.
+        """
+        if self.account_id is not None:
+            return self.account_id
+        conn = self.get_connection(self.avito_conn_id)
+        return conn.login or None
+
     def _map_record(self, raw: dict, cabinet_id: str | None) -> dict:
         """Map a raw CallV2 dict to the canonical 18-field output dict.
 
@@ -410,6 +427,7 @@ class AvitoHook(BaseHook):
         Auth-lifecycle (credential caching, token refresh on 401) is fully
         delegated to :meth:`_request_calls_page`.
         """
+        cabinet_id = self._resolve_cabinet_id()
         datetime_from = date_from + "T00:00:00+03:00"
         limit = _PAGE_LIMIT
         offset = 0
@@ -432,7 +450,7 @@ class AvitoHook(BaseHook):
                 break
 
             for raw in calls:
-                record = self._map_record(raw, None)
+                record = self._map_record(raw, cabinet_id)
                 if record["date"] is not None and date_from <= record["date"] <= date_to:
                     result.append(record)
 

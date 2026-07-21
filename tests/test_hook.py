@@ -308,6 +308,60 @@ class TestMapRecord:
 
 
 # ---------------------------------------------------------------------------
+# Test _resolve_cabinet_id
+# ---------------------------------------------------------------------------
+
+
+class TestResolveCabinetId:
+    def test_account_id_takes_priority_without_reading_connection(self):
+        """account_id set → returned as-is; connection is not read."""
+        hook = AvitoHook(avito_conn_id="avito_test", account_id="acc1")
+        hook.get_connection = MagicMock(side_effect=AssertionError("must not read connection"))
+        assert hook._resolve_cabinet_id() == "acc1"
+        hook.get_connection.assert_not_called()
+
+    def test_login_used_when_account_id_none(self):
+        """account_id=None → connection login is used as cabinet_id."""
+        hook = AvitoHook(avito_conn_id="avito_test")
+        conn = Connection(
+            conn_id="avito_test",
+            conn_type="http",
+            login="my_login",
+            extra=json.dumps({"client_id": "cid", "client_secret": "csec"}),
+        )
+        hook.get_connection = MagicMock(return_value=conn)
+        assert hook._resolve_cabinet_id() == "my_login"
+
+    def test_none_when_account_id_none_and_login_absent(self):
+        """account_id=None and no login → None."""
+        hook = _make_hook()  # connection has no login
+        assert hook._resolve_cabinet_id() is None
+
+    def test_none_when_account_id_none_and_login_empty(self):
+        """account_id=None and empty-string login → None."""
+        hook = AvitoHook(avito_conn_id="avito_test")
+        conn = Connection(
+            conn_id="avito_test",
+            conn_type="http",
+            login="",
+            extra=json.dumps({"client_id": "cid", "client_secret": "csec"}),
+        )
+        hook.get_connection = MagicMock(return_value=conn)
+        assert hook._resolve_cabinet_id() is None
+
+    def test_connection_error_propagates(self):
+        """account_id=None and get_connection raises → exception propagates (not None)."""
+        from airflow.exceptions import AirflowNotFoundException
+
+        hook = AvitoHook(avito_conn_id="avito_test")
+        hook.get_connection = MagicMock(
+            side_effect=AirflowNotFoundException("connection not found")
+        )
+        with pytest.raises(AirflowNotFoundException, match="not found"):
+            hook._resolve_cabinet_id()
+
+
+# ---------------------------------------------------------------------------
 # Test get_calls pagination
 # ---------------------------------------------------------------------------
 
@@ -428,6 +482,68 @@ class TestGetCalls:
         # Record 3 (from page2) is in range; records 1 & 2 have date=None and must be excluded
         assert len(result) == 1
         assert result[0]["id"] == "3"
+
+    def test_cabinet_id_in_record_from_account_id(self):
+        """get_calls stamps cabinet_id (first key) from account_id into each record."""
+        hook = _make_hook_with_token()
+        hook.account_id = "acc1"
+        page1 = {"calls": [_sample_call(1, "2026-06-09T10:00:00+03:00")], "error": None}
+        page2 = {"calls": [], "error": None}
+
+        with patch.object(hook, "_request_calls_page", side_effect=[page1, page2]):
+            with patch("time.sleep"):
+                result = hook.get_calls("2026-06-09", "2026-06-09")
+
+        assert len(result) == 1
+        assert result[0]["cabinet_id"] == "acc1"
+        assert tuple(result[0].keys())[0] == "cabinet_id"
+
+    def test_cabinet_id_from_login(self):
+        """get_calls resolves cabinet_id from connection login when account_id is None."""
+        hook = _make_hook_with_token()
+        conn = Connection(
+            conn_id="avito_test",
+            conn_type="http",
+            login="cabinet_login",
+            extra=json.dumps({"client_id": "cid", "client_secret": "csec"}),
+        )
+        hook.get_connection = MagicMock(return_value=conn)
+        page1 = {"calls": [_sample_call(1, "2026-06-09T10:00:00+03:00")], "error": None}
+        page2 = {"calls": [], "error": None}
+
+        with patch.object(hook, "_request_calls_page", side_effect=[page1, page2]):
+            with patch("time.sleep"):
+                result = hook.get_calls("2026-06-09", "2026-06-09")
+
+        assert result[0]["cabinet_id"] == "cabinet_login"
+
+    def test_resolve_cabinet_id_called_once(self):
+        """_resolve_cabinet_id is invoked exactly once per get_calls (not per record)."""
+        hook = _make_hook_with_token()
+        calls_page1 = [_sample_call(i, "2026-06-09T10:00:00+03:00") for i in range(1000)]
+        page1 = {"calls": calls_page1, "error": None}
+        page2 = {"calls": [_sample_call(1001, "2026-06-09T11:00:00+03:00")], "error": None}
+        page3 = {"calls": [], "error": None}
+
+        with patch.object(hook, "_resolve_cabinet_id", return_value="acc1") as mock_resolve:
+            with patch.object(hook, "_request_calls_page", side_effect=[page1, page2, page3]):
+                with patch("time.sleep"):
+                    result = hook.get_calls("2026-06-09", "2026-06-09")
+
+        assert len(result) == 1001
+        assert all(r["cabinet_id"] == "acc1" for r in result)
+        mock_resolve.assert_called_once()
+
+    def test_connection_error_aborts_get_calls(self):
+        """A connection-read failure during resolution propagates out of get_calls."""
+        from airflow.exceptions import AirflowNotFoundException
+
+        hook = _make_hook_with_token()
+        hook.get_connection = MagicMock(
+            side_effect=AirflowNotFoundException("connection not found")
+        )
+        with pytest.raises(AirflowNotFoundException, match="not found"):
+            hook.get_calls("2026-06-09", "2026-06-09")
 
 
 # ---------------------------------------------------------------------------

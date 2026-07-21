@@ -96,12 +96,12 @@
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] добавить метод `_resolve_cabinet_id(self) -> str | None`: если `self.account_id is not None` → вернуть его; иначе `conn = self.get_connection(self.avito_conn_id)` и `return conn.login or None`. **Без** try/except — исключение чтения connection пробрасывается
-- [ ] в `get_calls` вычислить `cabinet_id = self._resolve_cabinet_id()` до цикла и передавать его в `self._map_record(raw, cabinet_id)`
-- [ ] тесты `_resolve_cabinet_id` (`tests/test_hook.py`): `account_id` задан → его значение (connection не читается); `account_id=None` + `login` в connection → `login`; `account_id=None` + пустой/отсутствующий `login` → `None`
-- [ ] **error-path тест**: `account_id=None`, `get_connection` бросает исключение → `_resolve_cabinet_id`/`get_calls` пробрасывают его (например, `pytest.raises`), а не возвращают `None`
-- [ ] **интеграционный тест `get_calls`**: замокать `_request_calls_page` так, чтобы вернулась страница с одним звонком; проверить, что в итоговой записи `cabinet_id` соответствует `account_id`/`login`, стоит первым ключом, и что `_resolve_cabinet_id` вызван один раз (не per-record)
-- [ ] запустить тесты — должны пройти до следующей задачи
+- [x] добавить метод `_resolve_cabinet_id(self) -> str | None`: если `self.account_id is not None` → вернуть его; иначе `conn = self.get_connection(self.avito_conn_id)` и `return conn.login or None`. **Без** try/except — исключение чтения connection пробрасывается
+- [x] в `get_calls` вычислить `cabinet_id = self._resolve_cabinet_id()` до цикла и передавать его в `self._map_record(raw, cabinet_id)`
+- [x] тесты `_resolve_cabinet_id` (`tests/test_hook.py`): `account_id` задан → его значение (connection не читается); `account_id=None` + `login` в connection → `login`; `account_id=None` + пустой/отсутствующий `login` → `None`
+- [x] **error-path тест**: `account_id=None`, `get_connection` бросает исключение → `_resolve_cabinet_id`/`get_calls` пробрасывают его (например, `pytest.raises`), а не возвращают `None`
+- [x] **интеграционный тест `get_calls`**: замокать `_request_calls_page` так, чтобы вернулась страница с одним звонком; проверить, что в итоговой записи `cabinet_id` соответствует `account_id`/`login`, стоит первым ключом, и что `_resolve_cabinet_id` вызван один раз (не per-record)
+- [x] запустить тесты — должны пройти до следующей задачи
 
 ### Task 3: Сквозная запись `cabinet_id` в JSON и CSV оператором
 
