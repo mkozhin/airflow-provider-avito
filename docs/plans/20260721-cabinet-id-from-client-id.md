@@ -119,12 +119,12 @@
 
 ### Task 3: Verify acceptance criteria
 *Задача проверки — новых тестов не пишет; прогоняет существующие и сверяет критерии.*
-- [ ] `cabinet_id` = `client_id` в single- и multi-форме; первым ключом в JSON и CSV; никогда не `null`; строкового типа; ошибка чтения connection прерывает выгрузку
-- [ ] `login` нигде не участвует в резолвинге `cabinet_id` (grep по `conn.login` в `airflow_provider_avito/`)
-- [ ] connection читается один раз за `get_calls` (сквозной тест кэша зелёный)
-- [ ] доки согласованы: `client_id`-as-cabinet_id отражён, граница конфиденциальности зафиксирована в CONTEXT.md, `_redact` не изменён
-- [ ] запустить полный набор: `python -m pytest` (в этом окружении — `/home/mgcom/mkozhin/airflow-provider-cian/.venv/bin/python -m pytest`)
-- [ ] e2e тестов в проекте нет — пропустить
+- [x] `cabinet_id` = `client_id` в single- и multi-форме; первым ключом в JSON и CSV; никогда не `null`; строкового типа; ошибка чтения connection прерывает выгрузку — подтверждено: `_resolve_cabinet_id` возвращает `str(self._credentials[0])` (client_id), `-> str`; `_CSV_FIELDS = list(CALL_FIELDS)` и `CALL_FIELDS[0] == "cabinet_id"`; тесты `test_multi_form_returns_selected_account_client_id`, `test_single_form_returns_top_level_client_id`, `test_non_string_client_id_coerced_to_str`, `test_connection_error_propagates` зелёные
+- [x] `login` нигде не участвует в резолвинге `cabinet_id` (grep по `conn.login` в `airflow_provider_avito/`) — grep `conn.login\|\.login` → 0 совпадений (exit 1)
+- [x] connection читается один раз за `get_calls` (сквозной тест кэша зелёный) — `test_connection_read_once_shared_cache` (`_get_credentials.assert_called_once()`) зелёный
+- [x] доки согласованы: `client_id`-as-cabinet_id отражён, граница конфиденциальности зафиксирована в CONTEXT.md, `_redact` не изменён — README/README_RU строка 23 «login … ignored», таблица `cabinet_id` = client_id; CONTEXT.md строки 28-31 фиксируют публикацию client_id / секрет только client_secret; код `_redact` (avito.py:98-106) без изменений
+- [x] запустить полный набор: `python -m pytest` (в этом окружении — `/home/mgcom/mkozhin/airflow-provider-cian/.venv/bin/python -m pytest`) — 91 passed
+- [x] e2e тестов в проекте нет — пропустить (не применимо)
 
 ### Task 4: [Final] Финальная сверка и завершение плана
 *Финальная задача — новых code-тестов нет.*
