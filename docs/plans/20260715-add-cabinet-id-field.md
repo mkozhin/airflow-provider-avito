@@ -83,12 +83,12 @@
 - Modify: `tests/test_operator.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] в `CALL_FIELDS` добавить `"cabinet_id"` первым элементом (перед `"id"`); обновить комментарий над `CALL_FIELDS` (`avito.py:18-22`), где упоминается модель записи
-- [ ] изменить сигнатуру `_map_record` на `(self, raw, cabinet_id: str | None)` (аргумент **обязательный**, без дефолта) и добавить `"cabinet_id": cabinet_id` первым ключом возвращаемого dict; обновить docstring `_map_record` (`avito.py:328`) «17-field» → «18-field»
-- [ ] обновить `test_csv_fields_match_mapped_record` (`tests/test_operator.py`): вызывать `_map_record(raw, None)` явно, проверить `tuple(record.keys()) == CALL_FIELDS` c `cabinet_id` первым; добавить кейс `_map_record(raw, "acc1")` → `record["cabinet_id"] == "acc1"`
-- [ ] **обновить существующий `test_full_record_17_fields` (`tests/test_hook.py:248`)**: переименовать в `test_full_record_18_fields`, вызывать `_map_record(raw, None)` явно, сменить `assert len(record) == 17` → `== 18`, добавить проверку `record["cabinet_id"] is None`
-- [ ] добавить тест, что `CALL_FIELDS[0] == "cabinet_id"` и `len(CALL_FIELDS) == 18`
-- [ ] запустить тесты — должны пройти до следующей задачи
+- [x] в `CALL_FIELDS` добавить `"cabinet_id"` первым элементом (перед `"id"`); обновить комментарий над `CALL_FIELDS` (`avito.py:18-22`), где упоминается модель записи
+- [x] изменить сигнатуру `_map_record` на `(self, raw, cabinet_id: str | None)` (аргумент **обязательный**, без дефолта) и добавить `"cabinet_id": cabinet_id` первым ключом возвращаемого dict; обновить docstring `_map_record` (`avito.py:328`) «17-field» → «18-field»
+- [x] обновить `test_csv_fields_match_mapped_record` (`tests/test_operator.py`): вызывать `_map_record(raw, None)` явно, проверить `tuple(record.keys()) == CALL_FIELDS` c `cabinet_id` первым; добавить кейс `_map_record(raw, "acc1")` → `record["cabinet_id"] == "acc1"`
+- [x] **обновить существующий `test_full_record_17_fields` (`tests/test_hook.py:248`)**: переименовать в `test_full_record_18_fields`, вызывать `_map_record(raw, None)` явно, сменить `assert len(record) == 17` → `== 18`, добавить проверку `record["cabinet_id"] is None`
+- [x] добавить тест, что `CALL_FIELDS[0] == "cabinet_id"` и `len(CALL_FIELDS) == 18`
+- [x] запустить тесты — должны пройти до следующей задачи
 
 ### Task 2: Разрешение `cabinet_id` (`_resolve_cabinet_id`) и проводка в `get_calls`
 

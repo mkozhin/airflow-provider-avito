@@ -7,7 +7,13 @@ import pytest
 from airflow.exceptions import AirflowException
 from airflow.models import Connection
 
-from airflow_provider_avito.hooks.avito import Account, AvitoHook, get_accounts, parse_connection
+from airflow_provider_avito.hooks.avito import (
+    CALL_FIELDS,
+    Account,
+    AvitoHook,
+    get_accounts,
+    parse_connection,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -245,11 +251,16 @@ class TestFetchTokenBody:
 
 
 class TestMapRecord:
-    def test_full_record_17_fields(self):
+    def test_call_fields_starts_with_cabinet_id(self):
+        assert CALL_FIELDS[0] == "cabinet_id"
+        assert len(CALL_FIELDS) == 18
+
+    def test_full_record_18_fields(self):
         hook = _make_hook()
         raw = _sample_call()
-        record = hook._map_record(raw)
-        assert len(record) == 17
+        record = hook._map_record(raw, None)
+        assert len(record) == 18
+        assert record["cabinet_id"] is None
         assert record["id"] == "1"
         assert record["buyer_phone"] == "+79001234567"
         assert record["seller_phone"] == "+79007654321"
@@ -278,18 +289,18 @@ class TestMapRecord:
         }
         for status_id, label in expected.items():
             raw = _sample_call(status_id=status_id)
-            record = hook._map_record(raw)
+            record = hook._map_record(raw, None)
             assert record["status"] == label
 
     def test_unknown_status_id_fallback(self):
         hook = _make_hook()
         raw = _sample_call(status_id=99)
-        record = hook._map_record(raw)
+        record = hook._map_record(raw, None)
         assert record["status"] == "unknown_99"
 
     def test_missing_fields_no_exception(self):
         hook = _make_hook()
-        record = hook._map_record({})
+        record = hook._map_record({}, None)
         assert record["id"] is None
         assert record["price_rub"] is None
         assert record["date"] is None

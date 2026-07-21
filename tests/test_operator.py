@@ -200,8 +200,15 @@ def test_csv_fields_match_mapped_record():
         "isArbitrageAvailable": True,
         "recordUrl": "https://example.com/rec.mp3",
     }
-    record = hook._map_record(raw)
+    record = hook._map_record(raw, None)
     assert tuple(record.keys()) == CALL_FIELDS
+    assert CALL_FIELDS[0] == "cabinet_id"
+    assert record["cabinet_id"] is None
+
+    # cabinet_id is passed through verbatim as the first key
+    record_with_id = hook._map_record(raw, "acc1")
+    assert tuple(record_with_id.keys())[0] == "cabinet_id"
+    assert record_with_id["cabinet_id"] == "acc1"
 
 
 def test_operator_passes_account_id_to_hook(tmp_path):

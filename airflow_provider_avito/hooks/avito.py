@@ -20,7 +20,10 @@ _PAGE_LIMIT = 1000
 #: ``AvitoHook._map_record`` returns a dict whose keys follow this order;
 #: ``AvitoCallsOperator._CSV_FIELDS`` is derived from this tuple so that
 #: CSV column order matches exactly.
+#: ``cabinet_id`` is first: it marks which Avito cabinet a record came from
+#: (``account_id`` in multi-account form, else connection ``login``, else null).
 CALL_FIELDS: tuple[str, ...] = (
+    "cabinet_id",
     "id",
     "buyer_phone",
     "seller_phone",
@@ -324,8 +327,13 @@ class AvitoHook(BaseHook):
     # Helpers
     # ------------------------------------------------------------------
 
-    def _map_record(self, raw: dict) -> dict:
-        """Map a raw CallV2 dict to the canonical 17-field output dict."""
+    def _map_record(self, raw: dict, cabinet_id: str | None) -> dict:
+        """Map a raw CallV2 dict to the canonical 18-field output dict.
+
+        ``cabinet_id`` is a required argument (no default) and becomes the first
+        key of the returned dict; it identifies the Avito cabinet the record
+        belongs to. The caller (``get_calls``) resolves it once per invocation.
+        """
         price: int | None = raw.get("price")
         price_rub: float | None = (price / 100) if price is not None else None
         start_time: str | None = raw.get("startTime")
@@ -338,6 +346,7 @@ class AvitoHook(BaseHook):
         raw_id = raw.get("id")
         raw_item_id = raw.get("itemId")
         return {
+            "cabinet_id": cabinet_id,
             "id": str(raw_id) if raw_id is not None else None,
             "buyer_phone": raw.get("buyerPhone"),
             "seller_phone": raw.get("sellerPhone"),
@@ -423,7 +432,7 @@ class AvitoHook(BaseHook):
                 break
 
             for raw in calls:
-                record = self._map_record(raw)
+                record = self._map_record(raw, None)
                 if record["date"] is not None and date_from <= record["date"] <= date_to:
                     result.append(record)
 
