@@ -20,8 +20,9 @@ _PAGE_LIMIT = 1000
 #: ``AvitoHook._map_record`` returns a dict whose keys follow this order;
 #: ``AvitoCallsOperator._CSV_FIELDS`` is derived from this tuple so that
 #: CSV column order matches exactly.
-#: ``cabinet_id`` is first: it marks which Avito cabinet a record came from
-#: (``account_id`` in multi-account form, else connection ``login``, else null).
+#: ``cabinet_id`` is first: it is the cabinet's Avito ``client_id`` (the OAuth2
+#: identifier of the account being exported). It is always present — the export
+#: cannot authenticate without it — so this field is never null.
 CALL_FIELDS: tuple[str, ...] = (
     "cabinet_id",
     "id",
@@ -327,22 +328,28 @@ class AvitoHook(BaseHook):
     # Helpers
     # ------------------------------------------------------------------
 
-    def _resolve_cabinet_id(self) -> str | None:
+    def _resolve_cabinet_id(self) -> str:
         """Resolve the cabinet id for the calls being exported.
 
-        Priority: ``self.account_id`` (multi-account form) — returned as-is
-        without reading the connection.  Otherwise (single form) read the
-        connection and return ``conn.login or None`` (an empty/absent ``login``
-        is a normal case, not an error).
+        Returns the account's ``client_id`` — the real OAuth2 identifier of the
+        cabinet — obtained from :meth:`_get_credentials`.  Works identically for
+        the single and multi-account forms (``account_id`` is already applied as
+        the account selector inside ``_get_credentials``).
 
-        No try/except: a connection-read failure propagates and aborts the
-        export.  A silent ``None`` would emit records without established
-        provenance — exactly the problem ``cabinet_id`` exists to solve.
+        Reuses the ``self._credentials`` cache shared with
+        :meth:`_request_calls_page`, so the connection is read only once per
+        ``get_calls``.  The value is coerced with ``str(...)`` to guarantee a
+        string even if a non-string ``client_id`` was placed in the connection
+        ``extra``.
+
+        No try/except: a missing/invalid credential makes ``_get_credentials``
+        raise, which aborts the export.  The return type is ``str`` (not
+        ``str | None``) — ``cabinet_id`` is never null, so records are never
+        emitted without established provenance.
         """
-        if self.account_id is not None:
-            return self.account_id
-        conn = self.get_connection(self.avito_conn_id)
-        return conn.login or None
+        if self._credentials is None:
+            self._credentials = self._get_credentials()
+        return str(self._credentials[0])
 
     def _map_record(self, raw: dict, cabinet_id: str | None) -> dict:
         """Map a raw CallV2 dict to the canonical 18-field output dict.
@@ -427,8 +434,9 @@ class AvitoHook(BaseHook):
         Auth-lifecycle (credential caching, token refresh on 401) is fully
         delegated to :meth:`_request_calls_page`.
 
-        The cabinet_id is resolved once (via :meth:`_resolve_cabinet_id`) before
-        the loop and stamped onto every record.
+        The cabinet_id (the account's ``client_id``) is resolved once via
+        :meth:`_resolve_cabinet_id` before the loop and stamped onto every
+        record.
         """
         cabinet_id = self._resolve_cabinet_id()
         datetime_from = date_from + "T00:00:00+03:00"
