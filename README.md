@@ -20,7 +20,7 @@ Requires Python 3.10+ and `apache-airflow>=2.9.1`.
 
 Create an Airflow connection of type **HTTP** with `conn_id = avito_default` (or any name you pass to the operator).
 
-Only the **Extra** field is used for authentication. `login` and `password` are **not** used to authenticate. `password` is ignored entirely; `login`, however, is read as the record's `cabinet_id` in the single-account form (see [Output record schema](#output-record-schema)).
+Only the **Extra** field is used. `login` and `password` are ignored.
 
 ### Single account
 
@@ -30,8 +30,6 @@ Only the **Extra** field is used for authentication. `login` and `password` are 
   "client_secret": "your_client_secret"
 }
 ```
-
-Set the connection's `login` to a cabinet identifier to populate each record's `cabinet_id` (otherwise it is `null`).
 
 ### Multiple accounts
 
@@ -45,6 +43,8 @@ Set the connection's `login` to a cabinet identifier to populate each record's `
 ```
 
 Use `account_id` parameter on the operator to select which account to use.
+
+> **Note:** in the multi-account form, `cabinet_id` is the selected account's `client_id`, which **differs** from the `account_id` used to name file/GCS/S3 paths and BigQuery table suffixes (the example DAG uses `{BASE_DIR}/{account_id}/...` and `{BQ_TABLE}_{account_id}`). Do not expect the `cabinet_id` column to match the table/folder name.
 
 ## Quick start
 
@@ -92,7 +92,7 @@ Each record contains 18 fields. The canonical ordered list of field names is als
 
 | Field | Type | Description |
 |---|---|---|
-| `cabinet_id` | str | Avito cabinet id (`account_id`, else connection `login`, else null) |
+| `cabinet_id` | str | Avito `client_id` of the cabinet (from connection `extra`) — note: this value appears in the output records |
 | `id` | int | Call ID |
 | `buyer_phone` | str | Buyer phone |
 | `seller_phone` | str | Seller phone |

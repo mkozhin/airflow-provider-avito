@@ -20,7 +20,7 @@ pip install airflow-provider-avito
 
 Создайте Airflow connection типа **HTTP** с `conn_id = avito_default` (или любым именем, которое вы передаёте в оператор).
 
-Для аутентификации используется только поле **Extra**. Поля `login` и `password` **не** участвуют в аутентификации. `password` игнорируется полностью; при этом `login` в одиночной форме читается как `cabinet_id` записи (см. [Схема записи](#схема-записи)).
+Используется только поле **Extra**. Поля `login` и `password` игнорируются.
 
 ### Один кабинет
 
@@ -30,8 +30,6 @@ pip install airflow-provider-avito
   "client_secret": "ваш_client_secret"
 }
 ```
-
-Укажите в поле `login` идентификатор кабинета, чтобы заполнить `cabinet_id` каждой записи (иначе значение будет `null`).
 
 ### Несколько кабинетов
 
@@ -45,6 +43,8 @@ pip install airflow-provider-avito
 ```
 
 Параметр `account_id` оператора указывает, какой кабинет использовать.
+
+> **Примечание:** в форме нескольких кабинетов `cabinet_id` — это `client_id` выбранного аккаунта, и он **отличается** от `account_id`, которым именуются пути файлов/GCS/S3 и суффиксы BigQuery-таблиц (в примере DAG используются `{BASE_DIR}/{account_id}/...` и `{BQ_TABLE}_{account_id}`). Не ожидайте, что колонка `cabinet_id` совпадёт с именем таблицы/папки.
 
 ## Быстрый старт
 
@@ -92,7 +92,7 @@ WHERE toDateTime(snapshot_ts) = (
 
 | Поле | Тип | Описание |
 |---|---|---|
-| `cabinet_id` | str | Идентификатор кабинета Avito (`account_id`, иначе `login` из connection, иначе null) |
+| `cabinet_id` | str | `client_id` кабинета из connection `extra` — значение попадает в выходные записи |
 | `id` | int | Идентификатор звонка |
 | `buyer_phone` | str | Телефон покупателя |
 | `seller_phone` | str | Телефон продавца |

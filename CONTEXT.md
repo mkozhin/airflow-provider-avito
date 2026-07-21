@@ -4,7 +4,7 @@
 
 | Term | Definition |
 |---|---|
-| **Call** (звонок) | A single CPA phone call record returned by the Avito `callsByTime` API. Canonical representation: 18-field dict produced by `AvitoHook._map_record`. First field is `cabinet_id` — provenance of the record (`account_id`, else connection `login`, else `None`). |
+| **Call** (звонок) | A single CPA phone call record returned by the Avito `callsByTime` API. Canonical representation: 18-field dict produced by `AvitoHook._map_record`. First field is `cabinet_id` — the account's `client_id` (from connection `extra`), the provenance of the record. Always present (never `None`). |
 | **Account / Cabinet** (кабинет) | An Avito advertiser account identified by a sanitised string id. Public identity only — no secrets. Represented by `Account(id)`. |
 | **connection.extra** | JSON stored in the Airflow connection's *Extra* field. Two valid shapes: *single-form* (top-level `client_id` / `client_secret`) and *multi-form* (`accounts: [{id, client_id, client_secret}, ...]`). |
 | **single-form** | `connection.extra` with top-level `client_id` / `client_secret` and no `accounts` key. Used when a single Avito account is sufficient. |
@@ -24,7 +24,12 @@ Callers own policy (raising vs. returning empty).
 ### `AccountCredentials` (internal)
 Dataclass holding `id | None`, `client_id | None`, `client_secret | None`.
 `id` is sanitised on creation. `id=None` exclusively for `single`.
-**Never returned to external callers** — secrets must not leak.
+Not returned to external callers as a whole. Note the confidentiality boundary:
+`client_id` is now **published** as the record's `cabinet_id` (it is the public
+half of OAuth2), so it is no longer treated as a secret. **Only `client_secret`
+remains secret** and never leaves the hook. (`_redact` still masks both
+`client_id` and `client_secret` in **log** messages — logs and output data are
+separate channels.)
 
 ### `Account` (public)
 Dataclass holding sanitised `id: str` only. Returned by `get_accounts`, used
@@ -60,4 +65,4 @@ call-record field names (`cabinet_id` first). Single source of truth shared acro
 | `_get_credentials` | raise `AirflowException` with a message containing `'client_id'` (missing creds) or the `account_id` value (not found / missing) |
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |
 | `_request_calls_page` | raises `AirflowException` on second consecutive 401; other HTTP errors propagate from `_make_request` |
-| `_resolve_cabinet_id` | reads connection; exceptions propagate — a silent `None` would defeat provenance (contrast to `get_accounts` catch-all) |
+| `_resolve_cabinet_id` | returns the account's `client_id` via `_get_credentials` (cached — one connection read per hook); missing credentials raise and abort the export — `cabinet_id` is never `None` (contrast to `get_accounts` catch-all) |
