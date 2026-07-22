@@ -20,11 +20,12 @@ _PAGE_LIMIT = 1000
 #: ``AvitoHook._map_record`` returns a dict whose keys follow this order;
 #: ``AvitoCallsOperator._CSV_FIELDS`` is derived from this tuple so that
 #: CSV column order matches exactly.
-#: ``cabinet_id`` is first: it is the cabinet's Avito ``client_id`` (the OAuth2
-#: identifier of the account being exported). It is always present — the export
-#: cannot authenticate without it — so this field is never null.
+#: ``account_id`` is first: it is the cabinet's business identifier — the
+#: ``account_id`` selector in the multi-account form, or ``login`` in the
+#: single form (``None`` when no ``login`` is set). It is *not* the OAuth2
+#: ``client_id``.
 CALL_FIELDS: tuple[str, ...] = (
-    "cabinet_id",
+    "account_id",
     "id",
     "buyer_phone",
     "seller_phone",
@@ -100,10 +101,6 @@ def _redact(entry: object) -> object:
 
     If *entry* is a dict, ``client_id`` and ``client_secret`` values are
     replaced with ``'***'``.  All other types are returned unchanged.
-
-    Note: ``client_id`` is masked here in logs but is published as data
-    (``cabinet_id``) because it is the public half of the OAuth2 pair; only
-    ``client_secret`` is secret.
     """
     if not isinstance(entry, dict):
         return entry
@@ -336,31 +333,37 @@ class AvitoHook(BaseHook):
         """Return cached ``(client_id, client_secret)``, reading the connection once.
 
         Lazy-init: ``_get_credentials`` is invoked at most once per hook
-        instance.  Shared by ``_resolve_cabinet_id`` and ``_request_calls_page``
-        so both see the same single connection read.
+        instance, caching the result for repeated ``_request_calls_page`` calls.
         """
         if self._credentials is None:
             self._credentials = self._get_credentials()
         return self._credentials
 
-    def _resolve_cabinet_id(self) -> str:
-        """Return the cabinet id, coerced to ``str``.
+    def _resolve_account_id(self) -> str | None:
+        """Return the account id (the cabinet's business identifier), or ``None``.
 
-        The cabinet id is the account's ``client_id`` (a real OAuth2 identifier).
-        Same for single and multi-account forms (the ``account_id`` selector is
-        applied inside ``_get_credentials``).  Uses the shared credential cache,
-        so the connection is read once per ``get_calls``.  Never null: a
-        missing/invalid credential makes ``_get_credentials`` raise and aborts
-        the export.
+        In the multi-account form (``self.account_id`` set) this returns that
+        selector value without reading the connection. In the single form
+        (``account_id`` is ``None``) it reads the connection and returns
+        ``conn.login or None``.
+
+        Error policy: no try/except — a failure reading the connection
+        propagates and aborts the export (a silent ``None`` would mask lost
+        provenance).  ``login`` feeds ``account_id`` only; it never
+        participates in authentication.
         """
-        return str(self._ensure_credentials()[0])
+        if self.account_id is not None:
+            return self.account_id
+        conn = self.get_connection(self.avito_conn_id)
+        return conn.login or None
 
-    def _map_record(self, raw: dict, cabinet_id: str | None) -> dict:
+    def _map_record(self, raw: dict, account_id: str | None) -> dict:
         """Map a raw CallV2 dict to the canonical 18-field output dict.
 
-        ``cabinet_id`` is a required argument (no default) and becomes the first
-        key of the returned dict; it identifies the Avito cabinet the record
-        belongs to. The caller (``get_calls``) resolves it once per invocation.
+        ``account_id`` is a required argument (no default) and becomes the
+        first key of the returned dict; it identifies the Avito cabinet the
+        record belongs to (its business id). The caller (``get_calls``)
+        resolves it once per invocation.
         """
         price: int | None = raw.get("price")
         price_rub: float | None = (price / 100) if price is not None else None
@@ -374,7 +377,7 @@ class AvitoHook(BaseHook):
         raw_id = raw.get("id")
         raw_item_id = raw.get("itemId")
         return {
-            "cabinet_id": cabinet_id,
+            "account_id": account_id,
             "id": str(raw_id) if raw_id is not None else None,
             "buyer_phone": raw.get("buyerPhone"),
             "seller_phone": raw.get("sellerPhone"),
@@ -436,11 +439,11 @@ class AvitoHook(BaseHook):
         Auth-lifecycle (credential caching, token refresh on 401) is fully
         delegated to :meth:`_request_calls_page`.
 
-        The cabinet_id (the account's ``client_id``) is resolved once via
-        :meth:`_resolve_cabinet_id` before the loop and stamped onto every
+        The account_id (the cabinet's business id) is resolved once via
+        :meth:`_resolve_account_id` before the loop and stamped onto every
         record.
         """
-        cabinet_id = self._resolve_cabinet_id()
+        account_id = self._resolve_account_id()
         datetime_from = date_from + "T00:00:00+03:00"
         limit = _PAGE_LIMIT
         offset = 0
@@ -463,7 +466,7 @@ class AvitoHook(BaseHook):
                 break
 
             for raw in calls:
-                record = self._map_record(raw, cabinet_id)
+                record = self._map_record(raw, account_id)
                 if record["date"] is not None and date_from <= record["date"] <= date_to:
                     result.append(record)
 
