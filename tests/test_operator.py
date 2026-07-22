@@ -33,9 +33,9 @@ def _make_context(run_id: str = "manual__2026-06-01T00:00:00+00:00") -> dict:
     return {"run_id": run_id, "dag_run": SimpleNamespace(start_date=datetime(2026, 6, 1, 12, 0, 0))}
 
 
-def _make_record(date: str, call_id: int = 1, cabinet_id: str | None = "cab1") -> dict:
+def _make_record(date: str, call_id: int = 1, account_id: str | None = "acc1") -> dict:
     return {
-        "cabinet_id": cabinet_id,
+        "account_id": account_id,
         "id": call_id,
         "buyer_phone": "+70000000001",
         "seller_phone": "+70000000002",
@@ -119,7 +119,7 @@ def test_operator_skip_empty_days(tmp_path):
 
 def test_operator_json_output(tmp_path):
     op = _make_operator(base_dir=str(tmp_path), output_format="json")
-    record = _make_record("2026-06-01", 1, cabinet_id="acc42")
+    record = _make_record("2026-06-01", 1, account_id="acc42")
 
     with patch.object(AvitoHook, "get_calls", return_value=[record]):
         result = op.execute(_make_context())
@@ -130,19 +130,20 @@ def test_operator_json_output(tmp_path):
     parsed = json.loads(lines[0])
     assert parsed["id"] == 1
     assert parsed["date"] == "2026-06-01"
-    # cabinet_id must be present and the very first key in the JSON object
-    assert next(iter(parsed)) == "cabinet_id"
-    assert parsed["cabinet_id"] == "acc42"
+    # account_id must be present and the very first key in the JSON object
+    assert next(iter(parsed)) == "account_id"
+    assert parsed["account_id"] == "acc42"
 
 
-def test_operator_json_cabinet_id_null(tmp_path):
-    """cabinet_id=None must be written as JSON null and stay the first key.
+def test_operator_json_account_id_null(tmp_path):
+    """account_id=None must be written as JSON null and stay the first key.
 
-    Tests the operator's writer/serializer in isolation. The hook no longer
-    emits None for cabinet_id, but the serializer must still handle None.
+    Tests the operator's writer/serializer in isolation. A single-form
+    connection without a login intentionally yields account_id=None, so the
+    hook can emit None and the serializer must handle it (JSON null).
     """
     op = _make_operator(base_dir=str(tmp_path), output_format="json")
-    record = _make_record("2026-06-01", 1, cabinet_id=None)
+    record = _make_record("2026-06-01", 1, account_id=None)
 
     with patch.object(AvitoHook, "get_calls", return_value=[record]):
         result = op.execute(_make_context())
@@ -150,14 +151,14 @@ def test_operator_json_cabinet_id_null(tmp_path):
     path = result[0]["path"]
     line = open(path, encoding="utf-8").readline()
     parsed = json.loads(line)
-    assert next(iter(parsed)) == "cabinet_id"
-    assert parsed["cabinet_id"] is None
-    assert '"cabinet_id": null' in line
+    assert next(iter(parsed)) == "account_id"
+    assert parsed["account_id"] is None
+    assert '"account_id": null' in line
 
 
 def test_operator_csv_output(tmp_path):
     op = _make_operator(base_dir=str(tmp_path), output_format="csv")
-    record = _make_record("2026-06-01", 42, cabinet_id="acc42")
+    record = _make_record("2026-06-01", 42, account_id="acc42")
 
     with patch.object(AvitoHook, "get_calls", return_value=[record]):
         result = op.execute(_make_context())
@@ -172,19 +173,20 @@ def test_operator_csv_output(tmp_path):
     assert rows[0]["date"] == "2026-06-01"
     # Verify CSV headers match exactly — both content and order
     assert reader.fieldnames == _CSV_FIELDS
-    # cabinet_id must be the first column and carry the value
-    assert reader.fieldnames[0] == "cabinet_id"
-    assert rows[0]["cabinet_id"] == "acc42"
+    # account_id must be the first column and carry the value
+    assert reader.fieldnames[0] == "account_id"
+    assert rows[0]["account_id"] == "acc42"
 
 
-def test_operator_csv_cabinet_id_none_empty(tmp_path):
-    """cabinet_id=None must appear as an empty string in the first CSV column.
+def test_operator_csv_account_id_none_empty(tmp_path):
+    """account_id=None must appear as an empty string in the first CSV column.
 
-    Tests the operator's writer/serializer in isolation. The hook no longer
-    emits None for cabinet_id, but the serializer must still handle None.
+    Tests the operator's writer/serializer in isolation. A single-form
+    connection without a login intentionally yields account_id=None, so the
+    hook can emit None and the serializer must handle it (empty CSV cell).
     """
     op = _make_operator(base_dir=str(tmp_path), output_format="csv")
-    record = _make_record("2026-06-01", 1, cabinet_id=None)
+    record = _make_record("2026-06-01", 1, account_id=None)
 
     with patch.object(AvitoHook, "get_calls", return_value=[record]):
         result = op.execute(_make_context())
@@ -193,8 +195,8 @@ def test_operator_csv_cabinet_id_none_empty(tmp_path):
     with open(path, encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         rows = list(reader)
-    assert reader.fieldnames[0] == "cabinet_id"
-    assert rows[0]["cabinet_id"] == ""
+    assert reader.fieldnames[0] == "account_id"
+    assert rows[0]["account_id"] == ""
 
 
 def test_operator_invalid_format():
@@ -249,13 +251,13 @@ def test_csv_fields_match_mapped_record():
     }
     record = hook._map_record(raw, None)
     assert tuple(record.keys()) == CALL_FIELDS
-    assert CALL_FIELDS[0] == "cabinet_id"
-    assert record["cabinet_id"] is None
+    assert CALL_FIELDS[0] == "account_id"
+    assert record["account_id"] is None
 
-    # cabinet_id is passed through verbatim as the first key
+    # account_id is passed through verbatim as the first key
     record_with_id = hook._map_record(raw, "acc1")
-    assert tuple(record_with_id.keys())[0] == "cabinet_id"
-    assert record_with_id["cabinet_id"] == "acc1"
+    assert tuple(record_with_id.keys())[0] == "account_id"
+    assert record_with_id["account_id"] == "acc1"
 
 
 def test_operator_passes_account_id_to_hook(tmp_path):
@@ -272,7 +274,7 @@ def test_operator_drops_records_with_date_none(tmp_path):
     """Records where date is None (no startTime) must be silently skipped."""
     op = _make_operator(base_dir=str(tmp_path))
     records = [
-        {"cabinet_id": None,
+        {"account_id": None,
          "id": 1, "date": None, "buyer_phone": None, "seller_phone": None,
          "virtual_phone": None, "create_time": None, "start_time": None,
          "duration": None, "waiting_duration": None, "price": None,
@@ -320,10 +322,10 @@ def test_snapshot_ts_added_to_json_records(tmp_path):
         assert parsed["snapshot_ts"] == "2026-06-01T12:00:00"
 
 
-def test_snapshot_ts_keeps_cabinet_id_first(tmp_path):
-    """With add_snapshot_ts=True, snapshot_ts is appended at the end while cabinet_id stays first."""
+def test_snapshot_ts_keeps_account_id_first(tmp_path):
+    """With add_snapshot_ts=True, snapshot_ts is appended at the end while account_id stays first."""
     op = _make_operator(base_dir=str(tmp_path), output_format="json", add_snapshot_ts=True)
-    record = _make_record("2026-06-01", 1, cabinet_id="acc1")
+    record = _make_record("2026-06-01", 1, account_id="acc1")
 
     with patch.object(AvitoHook, "get_calls", return_value=[record]):
         result = op.execute(_make_context())
@@ -332,8 +334,8 @@ def test_snapshot_ts_keeps_cabinet_id_first(tmp_path):
     with open(path, encoding="utf-8") as f:
         parsed = json.loads(f.readline())
     keys = list(parsed.keys())
-    assert keys[0] == "cabinet_id"
-    assert parsed["cabinet_id"] == "acc1"
+    assert keys[0] == "account_id"
+    assert parsed["account_id"] == "acc1"
     assert keys[-1] == "snapshot_ts"
     assert parsed["snapshot_ts"] == "2026-06-01T12:00:00"
 
