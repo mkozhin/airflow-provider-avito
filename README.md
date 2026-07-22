@@ -20,7 +20,7 @@ Requires Python 3.10+ and `apache-airflow>=2.9.1`.
 
 Create an Airflow connection of type **HTTP** with `conn_id = avito_default` (or any name you pass to the operator).
 
-Only the **Extra** field is used. `login` and `password` are ignored.
+Authentication uses only the **Extra** field; `password` is ignored. In the single-account form `login` is read too — but only to populate the `account_id` column of output records, never for authentication.
 
 ### Single account
 
@@ -44,7 +44,7 @@ Only the **Extra** field is used. `login` and `password` are ignored.
 
 Use `account_id` parameter on the operator to select which account to use.
 
-> **Note:** in the multi-account form, `cabinet_id` is the selected account's `client_id`, which **differs** from the `account_id` used to name file/GCS/S3 paths and BigQuery table suffixes (the example DAG uses `{BASE_DIR}/{account_id}/...` and `{BQ_TABLE}_{account_id}`). Do not expect the `cabinet_id` column to match the table/folder name.
+> **Note:** the `account_id` column stamped onto every output record is the record's provenance. In the multi-account form it **matches** the `account_id` selector you pass to the operator — the same value used to name file/GCS/S3 paths and BigQuery table suffixes (the example DAG uses `{BASE_DIR}/{account_id}/...` and `{BQ_TABLE}_{account_id}`). In the single-account form it is the connection's `login` (or `null` when `login` is empty).
 
 ## Quick start
 
@@ -92,7 +92,7 @@ Each record contains 18 fields. The canonical ordered list of field names is als
 
 | Field | Type | Description |
 |---|---|---|
-| `cabinet_id` | str | Avito `client_id` of the cabinet (from connection `extra`) — note: this value appears in the output records |
+| `account_id` | str \| null | The cabinet's business identifier — record provenance: the `account_id` selector (multi-account form) or the connection's `login` (single-account form); `null` when unavailable |
 | `id` | int | Call ID |
 | `buyer_phone` | str | Buyer phone |
 | `seller_phone` | str | Seller phone |
