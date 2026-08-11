@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -14,6 +15,40 @@ log = logging.getLogger(__name__)
 _RETRY_STATUSES = (429, 500, 502, 503, 504)
 _BACKOFF_DELAYS = [1, 2, 4]
 _PAGE_LIMIT = 1000
+
+#: Character budget for a free-text diagnostic string (error messages).
+_TEXT_LIMIT = 300
+
+#: Character budget for a response header value copied into an event.
+_HEADER_LIMIT = 32
+
+#: Outcome a diagnostic event carries until the attempt determines its own.
+#: It never reaches Loki: the safety net in ``_make_request`` replaces it.
+_OUTCOME_UNKNOWN = "unknown"
+
+#: JSON decoder messages copied into a diagnostic event verbatim.  Each is a
+#: fixed literal of the standard decoder — the C scanner and the pure-Python
+#: one together — naming the parse failure without quoting the document.  The
+#: pure-Python scanner also formats two of its messages around a character
+#: taken from the document (``Invalid \escape: 'q'``, ``Invalid control
+#: character '\t' at``); those fall outside this set and are reported as
+#: :data:`_DECODER_MESSAGE_OTHER`.
+_DECODER_MESSAGES = frozenset(
+    {
+        "Expecting value",
+        "Expecting ',' delimiter",
+        "Expecting ':' delimiter",
+        "Expecting property name enclosed in double quotes",
+        "Extra data",
+        "Unterminated string starting at",
+        "Invalid control character at",
+        "Invalid \\escape",
+        "Invalid \\uXXXX escape",
+    }
+)
+
+#: Stands in for a decoder message outside :data:`_DECODER_MESSAGES`.
+_DECODER_MESSAGE_OTHER = "<other decoder message>"
 
 #: Canonical ordered tuple of call record field names.
 #: This is the single source of truth for field names and their order.
@@ -105,6 +140,152 @@ def _redact(entry: object) -> object:
     if not isinstance(entry, dict):
         return entry
     return {k: ("***" if k in ("client_id", "client_secret") else v) for k, v in entry.items()}
+
+
+def _truncate(value: str, limit: int = _TEXT_LIMIT) -> str:
+    """Bound a free-text diagnostic string to at most *limit* characters.
+
+    The ellipsis counts toward the limit, so the result never exceeds it.
+    """
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1] + "…"
+
+
+def _reads_as_empty_page(calls: object) -> bool:
+    """Whether ``get_calls`` reads this ``calls`` value as an empty page.
+
+    Its ``payload.get("calls") or []`` substitutes an empty page for a falsy
+    value and keeps a truthy one, iterating it record by record.  A value whose
+    own ``__bool__`` raises makes that line raise as well, which is the loud
+    half, so it is reported as such.  Never raises.
+    """
+    try:
+        return not calls
+    except Exception:
+        return False
+
+
+def _summarize_calls(data: object) -> tuple[int | None, bool, str]:
+    """Return (calls_count, shape_ok, payload_kind) for a raw body — diagnostics only.
+
+    Mirrors the unwrapping ``get_calls`` performs: both the documented
+    ``{"calls": [...]}`` shape and the ``{"result": {"calls": [...]}}`` shape
+    Avito returns in practice. Never raises and never influences control flow.
+
+    ``shape_ok=False`` when the unwrapped payload isn't a dict, ``calls`` is
+    absent/not a list, or any element of ``calls`` isn't itself a dict.
+    ``calls_count`` is None whenever there is no list to count.
+
+    ``payload_kind`` is a bounded label separating bodies that share the same
+    counts but not the same fate downstream:
+
+    * ``"dict"`` — get_calls unwraps the body and reads a page out of it; an
+      absent, null or otherwise empty ``calls`` is an empty page to it.
+    * ``"calls_non_list"`` — ``calls`` holds a non-empty value that is not a
+      list; get_calls keeps that value and iterates it.
+    * ``"result_non_dict"`` — ``result`` holds something other than a dict.
+    * ``"non_dict"`` — the body itself isn't a dict.
+
+    The last three make get_calls raise (``AttributeError``/``TypeError``), so
+    in Grafana they mark a failed run rather than a quiet zero.
+    """
+    if not isinstance(data, dict):
+        return None, False, "non_dict"
+    payload = data.get("result", data)
+    if not isinstance(payload, dict):
+        return None, False, "result_non_dict"
+    calls = payload.get("calls")
+    if not isinstance(calls, list):
+        return None, False, "dict" if _reads_as_empty_page(calls) else "calls_non_list"
+    return len(calls), all(isinstance(c, dict) for c in calls), "dict"
+
+
+def _summarize_error(error: object) -> tuple[int | None, str | None]:
+    """Allowlist extractor for the ``error`` field: only ``code``/``message``, truncated.
+
+    Values of an unexpected type are described by their type rather than
+    serialized, at both levels — a non-dict ``error`` and a non-str ``message``
+    — so no unvetted content reaches the diagnostic event.  A message is copied
+    only at exactly ``str``: a subclass could redefine the length and slicing
+    :func:`_truncate` relies on.  Defensive against odd values: must not itself
+    raise and mask the real ``AirflowException``.
+    """
+    if not isinstance(error, dict):
+        return None, f"<non-dict error: {type(error).__name__}>"
+    raw_code = error.get("code")
+    code = raw_code if type(raw_code) is int else None  # `type(...) is int` excludes bool
+    message = error.get("message")
+    if message is None:
+        return code, None
+    if type(message) is not str:
+        return code, f"<non-str message: {type(message).__name__}>"
+    return code, _truncate(message)
+
+
+def _bounded_header(value: object) -> str | None:
+    """Bound a response header value to a short, diagnostics-sized string.
+
+    Only a value of exactly type ``str`` is copied.  Anything else the response
+    object hands over is described by its type, the same policy
+    :func:`_summarize_error` applies to a non-str ``message``: converting an
+    unknown object would run its own ``__str__`` and put whatever that returns
+    into the event, and a ``str`` subclass could redefine truthiness, length and
+    slicing — the operations used below.  Runs inside the instrumented request,
+    on the path that decides whether a 429 is retried, so it never raises and
+    never turns a retryable status into a hard failure.
+    """
+    if value is None:
+        return None
+    if type(value) is not str:
+        return f"<non-str header: {type(value).__name__}>"
+    if not value:
+        return None
+    return _truncate(value, limit=_HEADER_LIMIT)
+
+
+def _decoder_position(exc: BaseException) -> str | None:
+    """Describe where JSON decoding gave up, or return ``None`` when unknowable.
+
+    Only :class:`json.JSONDecodeError` is described, and only through wording
+    this module chose in advance: the message is copied when it is one of the
+    literals in :data:`_DECODER_MESSAGES` and replaced by
+    :data:`_DECODER_MESSAGE_OTHER` otherwise, so no character of the parsed
+    document can reach the event through the text.  The coordinates are counted
+    in the document and carry nothing from it.  Any other ``ValueError`` — a
+    third-party decoder, a response object of unknown provenance — may quote
+    what it was parsing and is left to ``exception_type`` alone.
+
+    The value is rebuilt from the exception's own attributes rather than taken
+    from its ``__str__``, and every attribute is used only at the exact type it
+    is expected in.  Runs with a real exception in flight, so it never raises.
+    """
+    if not isinstance(exc, json.JSONDecodeError):
+        return None
+    msg = getattr(exc, "msg", None)
+    lineno = getattr(exc, "lineno", None)
+    colno = getattr(exc, "colno", None)
+    pos = getattr(exc, "pos", None)
+    known = type(msg) is str and msg in _DECODER_MESSAGES
+    text = msg if known else _DECODER_MESSAGE_OTHER
+    if type(lineno) is int and type(colno) is int and type(pos) is int:
+        text = f"{text}: line {lineno} column {colno} (char {pos})"
+    return _truncate(text)
+
+
+def _record_exception(event: dict, exc: BaseException) -> None:
+    """Stamp the exception's type onto *event*, keeping the first one recorded.
+
+    Only the type: exception texts reaching this point embed the API's ``error``
+    object, a slice of the raw response body, or — for network failures — the
+    environment's proxy URL, credentials included.  The event's allowlist keeps
+    all of that out of Loki.  The one outcome whose text is safe by construction
+    (``invalid_json``) fills ``exception_message`` itself.
+    """
+    if event["exception_type"] is None:
+        event["exception_type"] = type(exc).__name__
 
 
 def parse_connection(extra: dict) -> AvitoConnectionConfig:

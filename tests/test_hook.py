@@ -4,6 +4,7 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from airflow.exceptions import AirflowException
 from airflow.models import Connection
 
@@ -11,6 +12,12 @@ from airflow_provider_avito.hooks.avito import (
     CALL_FIELDS,
     Account,
     AvitoHook,
+    _bounded_header,
+    _decoder_position,
+    _record_exception,
+    _summarize_calls,
+    _summarize_error,
+    _truncate,
     get_accounts,
     parse_connection,
 )
@@ -40,12 +47,34 @@ def _make_hook_with_token() -> AvitoHook:
     return hook
 
 
-def _mock_response(status_code: int, json_data: dict | None = None) -> MagicMock:
+def _mock_response(
+    status_code: int,
+    json_data: object | None = None,
+    headers: dict | None = None,
+) -> MagicMock:
     resp = MagicMock()
     resp.status_code = status_code
     resp.json.return_value = json_data if json_data is not None else {}
     resp.text = str(json_data)
+    resp.headers = headers or {}
     return resp
+
+
+class _HostileStr(str):
+    """A ``str`` subclass whose every string operation raises.
+
+    Stands for any object that passes an ``isinstance(..., str)`` gate while
+    answering the operations behind it with code of its own.
+    """
+
+    def __bool__(self) -> bool:
+        raise RuntimeError("nope")
+
+    def __len__(self) -> int:
+        raise RuntimeError("nope")
+
+    def __getitem__(self, item) -> str:
+        raise RuntimeError("nope")
 
 
 def _sample_call(
@@ -849,3 +878,420 @@ class TestGetCredentialsSanitization:
         )
         hook.get_connection = MagicMock(return_value=conn)
         assert hook._get_credentials() == ("c1", "s1")
+
+
+# ---------------------------------------------------------------------------
+# Test _summarize_calls (diagnostics only — never influences control flow)
+# ---------------------------------------------------------------------------
+
+
+class TestSummarizeCalls:
+    def test_flat_shape_with_one_record(self):
+        assert _summarize_calls({"calls": [{"id": 1}]}) == (1, True, "dict")
+
+    def test_result_wrapped_empty_page(self):
+        assert _summarize_calls({"result": {"calls": []}}) == (0, True, "dict")
+
+    def test_missing_calls_key(self):
+        assert _summarize_calls({"result": {}}) == (None, False, "dict")
+        assert _summarize_calls({}) == (None, False, "dict")
+
+    def test_empty_calls_value_reads_as_an_empty_page(self):
+        """get_calls substitutes an empty page for a falsy `calls`, so it is `dict`."""
+        assert _summarize_calls({"calls": None}) == (None, False, "dict")
+        assert _summarize_calls({"calls": ""}) == (None, False, "dict")
+        assert _summarize_calls({"calls": {}}) == (None, False, "dict")
+        assert _summarize_calls({"calls": 0}) == (None, False, "dict")
+
+    def test_non_empty_calls_that_is_not_a_list(self):
+        """get_calls keeps such a value and fails on its elements — its own label."""
+        assert _summarize_calls({"calls": "abc"}) == (None, False, "calls_non_list")
+        assert _summarize_calls({"calls": {"a": 1}}) == (None, False, "calls_non_list")
+        assert _summarize_calls({"calls": 5}) == (None, False, "calls_non_list")
+        assert _summarize_calls({"result": {"calls": "ab"}}) == (
+            None,
+            False,
+            "calls_non_list",
+        )
+
+    def test_result_is_not_a_dict(self):
+        assert _summarize_calls({"result": None}) == (None, False, "result_non_dict")
+        assert _summarize_calls({"result": []}) == (None, False, "result_non_dict")
+        assert _summarize_calls({"result": "x"}) == (None, False, "result_non_dict")
+
+    def test_body_is_not_a_dict(self):
+        assert _summarize_calls([]) == (None, False, "non_dict")
+        assert _summarize_calls("string body") == (None, False, "non_dict")
+        assert _summarize_calls(None) == (None, False, "non_dict")
+
+    def test_non_dict_elements_are_counted_but_shape_is_not_ok(self):
+        assert _summarize_calls({"calls": [None]}) == (1, False, "dict")
+        assert _summarize_calls({"calls": ["x"]}) == (1, False, "dict")
+        assert _summarize_calls({"calls": [{"id": 1}, "x"]}) == (2, False, "dict")
+
+    def test_payload_kind_is_a_bounded_label(self):
+        """payload_kind is one of four constants, never derived from the body."""
+        bodies = [
+            {"calls": [{"id": 1}]},
+            {"result": {"calls": []}},
+            {"result": {}},
+            {"calls": None},
+            {"calls": "leaked-value"},
+            {"result": {"calls": {"leaked-key": 1}}},
+            {"result": None},
+            {"result": []},
+            {"result": "leaked-value"},
+            [],
+            "leaked-value",
+            None,
+            42,
+            {"calls": ["leaked-value"]},
+        ]
+        kinds = {_summarize_calls(body)[2] for body in bodies}
+        assert kinds <= {"dict", "calls_non_list", "result_non_dict", "non_dict"}
+
+    def test_never_raises_on_odd_values(self):
+        class Weird:
+            def __eq__(self, other):
+                raise RuntimeError("boom")
+
+        class Unbooleanable:
+            def __bool__(self):
+                raise RuntimeError("boom")
+
+        assert _summarize_calls({"calls": [Weird()]}) == (1, False, "dict")
+        assert _summarize_calls(Weird()) == (None, False, "non_dict")
+        # get_calls raises on such a value too, so it belongs to the loud label.
+        assert _summarize_calls({"calls": Unbooleanable()}) == (None, False, "calls_non_list")
+
+
+# ---------------------------------------------------------------------------
+# Test _truncate
+# ---------------------------------------------------------------------------
+
+
+class TestTruncate:
+    def test_short_string_is_unchanged(self):
+        assert _truncate("short") == "short"
+
+    def test_string_exactly_at_limit_is_unchanged(self):
+        value = "x" * 300
+        assert _truncate(value) == value
+
+    def test_long_string_is_truncated_within_the_limit(self):
+        result = _truncate("x" * 500)
+        assert len(result) == 300
+        assert result.endswith("…")
+
+    def test_header_limit(self):
+        result = _truncate("y" * 100, limit=32)
+        assert len(result) == 32
+        assert result == "y" * 31 + "…"
+
+    def test_value_one_over_the_limit(self):
+        result = _truncate("z" * 301)
+        assert len(result) == 300
+
+    def test_zero_limit_returns_empty_string(self):
+        assert _truncate("anything", limit=0) == ""
+        assert _truncate("anything", limit=-5) == ""
+
+    def test_empty_string(self):
+        assert _truncate("") == ""
+
+
+# ---------------------------------------------------------------------------
+# Test _summarize_error (allowlist: only `code` and `message`)
+# ---------------------------------------------------------------------------
+
+
+class TestSummarizeError:
+    def test_plain_error_object(self):
+        assert _summarize_error({"code": 1002, "message": "rate limited"}) == (
+            1002,
+            "rate limited",
+        )
+
+    def test_code_of_a_non_int_type_is_dropped(self):
+        assert _summarize_error({"code": "1002", "message": "m"}) == (None, "m")
+        assert _summarize_error({"code": 10.5, "message": "m"}) == (None, "m")
+        assert _summarize_error({"code": None, "message": "m"}) == (None, "m")
+
+    def test_bool_code_is_dropped(self):
+        assert _summarize_error({"code": True, "message": "m"}) == (None, "m")
+        assert _summarize_error({"code": False, "message": "m"}) == (None, "m")
+
+    def test_missing_message_is_none(self):
+        assert _summarize_error({"code": 7}) == (7, None)
+        assert _summarize_error({"code": 7, "message": None}) == (7, None)
+
+    def test_long_message_is_truncated(self):
+        code, message = _summarize_error({"code": 1, "message": "m" * 500})
+        assert code == 1
+        assert len(message) == 300
+        assert message.endswith("…")
+
+    def test_non_dict_error_is_described_by_type(self):
+        assert _summarize_error(["a", "b"]) == (None, "<non-dict error: list>")
+        assert _summarize_error("boom") == (None, "<non-dict error: str>")
+        assert _summarize_error(None) == (None, "<non-dict error: NoneType>")
+        assert _summarize_error(42) == (None, "<non-dict error: int>")
+
+    def test_extra_keys_are_not_extracted(self):
+        code, message = _summarize_error(
+            {
+                "code": 1,
+                "message": "ok",
+                "details": {"a": 1},
+                "trace": "tb",
+                "payload": [1, 2],
+            }
+        )
+        assert (code, message) == (1, "ok")
+
+    def test_does_not_raise_on_odd_values(self):
+        class Weird:
+            def __str__(self):
+                raise RuntimeError("boom")
+
+            def __repr__(self):
+                raise RuntimeError("boom")
+
+        assert _summarize_error({"code": Weird(), "message": Weird()}) == (
+            None,
+            "<non-str message: Weird>",
+        )
+        assert _summarize_error(Weird()) == (None, "<non-dict error: Weird>")
+
+
+class TestSummarizeErrorPrivacy:
+    def test_nested_details_never_reach_the_event(self):
+        error = {
+            "code": 1,
+            "message": "ok",
+            "details": {"phone": "+79001234567", "secret": "SEKRET"},
+        }
+        rendered = repr(_summarize_error(error))
+        assert "+79001234567" not in rendered
+        assert "SEKRET" not in rendered
+
+    def test_dict_message_is_described_by_type_only(self):
+        error = {"code": 1, "message": {"phone": "+79001234567", "secret": "SEKRET"}}
+        assert _summarize_error(error) == (1, "<non-str message: dict>")
+
+    def test_list_message_is_described_by_type_only(self):
+        error = {"code": 1, "message": ["+79001234567", "SEKRET"]}
+        result = _summarize_error(error)
+        assert result == (1, "<non-str message: list>")
+        rendered = repr(result)
+        assert "+79001234567" not in rendered
+        assert "SEKRET" not in rendered
+
+    def test_a_str_subclass_message_is_described_by_type_only(self):
+        """Truncation asks a string for its length and a slice — a subclass answers."""
+        error = {"code": 1, "message": _HostileStr("+79001234567 SEKRET")}
+
+        assert _summarize_error(error) == (1, "<non-str message: _HostileStr>")
+
+
+# ---------------------------------------------------------------------------
+# Test _bounded_header
+# ---------------------------------------------------------------------------
+
+
+class TestBoundedHeader:
+    def test_short_value_is_unchanged(self):
+        assert _bounded_header("100") == "100"
+
+    def test_long_value_is_truncated_to_32(self):
+        result = _bounded_header("h" * 200)
+        assert len(result) == 32
+        assert result.endswith("…")
+
+    def test_missing_value_is_none(self):
+        assert _bounded_header(None) is None
+        assert _bounded_header("") is None
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            (5, "<non-str header: int>"),
+            (["1"], "<non-str header: list>"),
+            (b"1", "<non-str header: bytes>"),
+        ],
+    )
+    def test_non_str_value_is_described_by_its_type(self, value, expected):
+        assert _bounded_header(value) == expected
+
+    def test_a_hostile_value_is_neither_rendered_nor_asked_anything(self):
+        """The type is read off the class; the value's own methods stay uncalled."""
+
+        class Hostile:
+            def __str__(self) -> str:
+                return "+79001234567 SEKRET"
+
+            def __bool__(self) -> bool:
+                raise RuntimeError("nope")
+
+            def __len__(self) -> int:
+                raise RuntimeError("nope")
+
+        result = _bounded_header(Hostile())
+
+        assert result == "<non-str header: Hostile>"
+        assert "SEKRET" not in result
+
+    def test_a_str_subclass_is_described_by_its_type(self):
+        """Only exactly ``str`` is copied — a subclass owns the operations below it."""
+        result = _bounded_header(_HostileStr("100"))
+
+        assert result == "<non-str header: _HostileStr>"
+
+
+# ---------------------------------------------------------------------------
+# Test _decoder_position
+# ---------------------------------------------------------------------------
+
+
+class TestDecoderPosition:
+    def test_standard_decoder_error_reports_its_position(self):
+        exc = json.JSONDecodeError("Expecting value", "!!!", 0)
+
+        assert _decoder_position(exc) == "Expecting value: line 1 column 1 (char 0)"
+
+    def test_the_document_being_parsed_stays_out_of_the_text(self):
+        body = '{"phone": "+79001234567", "secret": "SEKRET"'
+        exc = json.JSONDecodeError("Expecting ',' delimiter", body, len(body))
+
+        result = _decoder_position(exc)
+
+        assert "+79001234567" not in result
+        assert "SEKRET" not in result
+
+    def test_the_error_requests_raises_is_described(self):
+        """`resp.json()` failing on a real Response is what the hook sees in practice."""
+        resp = requests.models.Response()
+        resp.status_code = 200
+        resp._content = b"not json"
+        with pytest.raises(ValueError) as excinfo:
+            resp.json()
+
+        assert _decoder_position(excinfo.value) == "Expecting value: line 1 column 1 (char 0)"
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            ValueError('cannot decode body: {"phone": "+79001234567"}'),
+            UnicodeDecodeError("utf-8", b"SEKRET", 0, 1, "invalid start byte"),
+        ],
+        ids=["plain_value_error", "unicode_error"],
+    )
+    def test_any_other_decoding_failure_is_left_to_the_type_alone(self, exc):
+        """A third-party decoder may quote what it was parsing — its text is not taken."""
+        assert _decoder_position(exc) is None
+
+    def test_a_message_the_scanner_built_around_a_body_character_is_replaced(self):
+        """The pure-Python scanner formats `Invalid \\escape: 'X'` around a body character."""
+        with pytest.raises(json.JSONDecodeError) as excinfo:
+            json.decoder.py_scanstring('"\\ю"', 1)
+        assert "ю" in excinfo.value.msg  # the leak this replacement closes
+
+        result = _decoder_position(excinfo.value)
+
+        assert "ю" not in result
+        assert result == "<other decoder message>: line 1 column 3 (char 2)"
+
+    def test_a_subclass_with_odd_attributes_still_yields_a_bounded_string(self):
+        class Odd(json.JSONDecodeError):
+            def __init__(self) -> None:
+                self.msg = {"phone": "+79001234567"}
+                self.lineno = None
+                self.colno = None
+                self.pos = None
+
+        result = _decoder_position(Odd())
+
+        assert result == "<other decoder message>"
+
+    def test_a_str_subclass_message_is_replaced(self):
+        class Odd(json.JSONDecodeError):
+            def __init__(self) -> None:
+                self.msg = _HostileStr("Expecting value")
+                self.lineno = 1
+                self.colno = 1
+                self.pos = 0
+
+        assert _decoder_position(Odd()) == "<other decoder message>: line 1 column 1 (char 0)"
+
+    def test_a_long_message_is_replaced(self):
+        exc = json.JSONDecodeError("m" * 500, "", 0)
+
+        assert _decoder_position(exc) == "<other decoder message>: line 1 column 1 (char 0)"
+
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            ("", "Expecting value: line 1 column 1 (char 0)"),
+            (
+                "<html><body>502 Bad Gateway</body></html>",
+                "Expecting value: line 1 column 1 (char 0)",
+            ),
+            (
+                '{"result": {"calls": [{"id": 1',
+                "Expecting ',' delimiter: line 1 column 31 (char 30)",
+            ),
+            (
+                '{"result": {"calls": ["ab',
+                "Unterminated string starting at: line 1 column 23 (char 22)",
+            ),
+            ('{"calls": []} trailing', "Extra data: line 1 column 15 (char 14)"),
+            ('{"calls" []}', "Expecting ':' delimiter: line 1 column 10 (char 9)"),
+            (
+                "{calls: []}",
+                "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+            ),
+        ],
+        ids=["empty", "html", "truncated", "unterminated", "extra_data", "no_colon", "bare_key"],
+    )
+    def test_common_failure_shapes_stay_distinguishable(self, body, expected):
+        """Every shape a broken response takes in practice keeps its own description."""
+        resp = requests.models.Response()
+        resp.status_code = 200
+        resp._content = body.encode()
+        with pytest.raises(ValueError) as excinfo:
+            resp.json()
+
+        assert _decoder_position(excinfo.value) == expected
+
+
+# ---------------------------------------------------------------------------
+# Test _record_exception (writes only the exception type)
+# ---------------------------------------------------------------------------
+
+
+def _blank_event() -> dict:
+    return {"exception_type": None, "exception_message": None}
+
+
+class TestRecordException:
+    def test_records_the_type_only(self):
+        event = _blank_event()
+        _record_exception(event, ValueError("x" * 500))
+        assert event["exception_type"] == "ValueError"
+        assert event["exception_message"] is None
+
+    def test_message_with_sensitive_text_is_not_recorded(self):
+        event = _blank_event()
+        _record_exception(
+            event,
+            AirflowException("proxy http://user:SEKRET@proxy:3128 failed +79001234567"),
+        )
+        rendered = repr(event)
+        assert "SEKRET" not in rendered
+        assert "+79001234567" not in rendered
+
+    def test_first_recorded_type_wins(self):
+        event = _blank_event()
+        _record_exception(event, ValueError("first"))
+        _record_exception(event, KeyError("second"))
+        assert event["exception_type"] == "ValueError"
