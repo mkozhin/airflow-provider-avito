@@ -184,18 +184,21 @@ def _summarize_calls(data: object) -> tuple[int | None, bool, str]:
     absent/not a list, or any element of ``calls`` isn't itself a dict.
     ``calls_count`` is None whenever there is no list to count.
 
-    ``payload_kind`` is a bounded label separating bodies that share the same
-    counts but not the same fate downstream:
+    ``payload_kind`` is a bounded label naming the level at which the body
+    stopped matching the expected shape:
 
-    * ``"dict"`` — get_calls unwraps the body and reads a page out of it; an
-      absent, null or otherwise empty ``calls`` is an empty page to it.
+    * ``"dict"`` — get_calls unwraps the body and reaches ``calls``; an absent,
+      null or otherwise empty ``calls`` is an empty page to it.
     * ``"calls_non_list"`` — ``calls`` holds a non-empty value that is not a
       list; get_calls keeps that value and iterates it.
     * ``"result_non_dict"`` — ``result`` holds something other than a dict.
     * ``"non_dict"`` — the body itself isn't a dict.
 
-    The last three make get_calls raise (``AttributeError``/``TypeError``), so
-    in Grafana they mark a failed run rather than a quiet zero.
+    A run ends red on the last three, and also on ``"dict"`` with
+    ``shape_ok=False`` and a non-None ``calls_count`` — a ``calls`` list
+    holding non-dicts, which get_calls iterates until an element raises. The
+    quiet zero is ``"dict"`` with ``calls_count=None``, and a well-formed page
+    is ``"dict"`` with ``shape_ok=True``; both leave the task green.
     """
     if not isinstance(data, dict):
         return None, False, "non_dict"

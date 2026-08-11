@@ -2011,6 +2011,8 @@ _UNWRAP_BODIES = [
     ("int_calls", {"calls": 5}),
     ("wrapped_string_calls", {"result": {"calls": "ab"}}),
     ("null_result", {"result": None}),
+    ("null_element", {"calls": [None]}),
+    ("mixed_elements", {"calls": [_sample_call(), "x"]}),
     ("non_dict_body", ["a", "b"]),
 ]
 
@@ -2040,9 +2042,17 @@ class TestSummarizeCallsTracksGetCalls:
 
         event = _events(hook)[0]
         if collected is None:
-            # get_calls cannot read a page out of this body; the label says which
-            # level failed, and never claims the quiet "dict".
-            assert event["payload_kind"] in ("non_dict", "result_non_dict", "calls_non_list")
+            # get_calls cannot read a page out of this body, and the event says so:
+            # either the label names the level that failed, or a recognised `calls`
+            # list turned out to hold non-dicts.
+            assert event["payload_kind"] in (
+                "non_dict",
+                "result_non_dict",
+                "calls_non_list",
+            ) or (event["calls_shape_ok"] is False and event["calls_count"] is not None)
+            # The quiet zero stays distinguishable: it is the one combination this
+            # branch never produces.
+            assert not (event["payload_kind"] == "dict" and event["calls_count"] is None)
         else:
             assert event["payload_kind"] == "dict"
             # `calls_count` is None where no list was recognised — get_calls reads
