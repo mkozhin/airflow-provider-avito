@@ -76,7 +76,10 @@ Interruptions of the task itself are outside that guard and travel on:
 `AirflowTaskTerminated` derive from `BaseException`, so neither `push` nor the
 `finally` block in `_make_request` catches them. They mean the task is being
 stopped rather than that Loki failed, and the alarm and the signal fire once —
-absorbing one would keep the task alive past the moment it must die.
+absorbing one would keep the task alive past the moment it must die. For the
+same reason the `finally` block checks `sys.exc_info()` and skips the push
+entirely when an interruption is on its way out: sending would hold the stop for
+the length of a push, so the attempt a stop cut short is left unreported.
 
 Not thread-safe, deliberately — the same model as the rest of `AvitoHook`'s
 state (`_token`, `_credentials`). One operator run constructs one client and

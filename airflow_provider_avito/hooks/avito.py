@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -636,7 +637,15 @@ class AvitoHook(BaseHook):
                     event["outcome"] = "unexpected_error"
                 raise
             finally:
-                if self._loki is not None:
+                # An interruption on its way out means the task is being stopped, and
+                # the alarm or signal behind it fires once: sending the event here
+                # would hold the stop for the length of a push. The attempt that a
+                # stop cut short goes unreported, deliberately — the reason for it is
+                # in the Airflow task log.
+                in_flight = sys.exc_info()[1]
+                if self._loki is not None and (
+                    in_flight is None or isinstance(in_flight, Exception)
+                ):
                     try:
                         self._loki.push(event)
                     except Exception as push_error:

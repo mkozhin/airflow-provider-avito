@@ -1926,6 +1926,26 @@ class TestInterruptedPushStopsTheTask:
         # The attempt that was in flight stays visible as the interruption's context.
         assert isinstance(excinfo.value.__context__, _AvitoAuthError)
 
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            AirflowTaskTimeout("execution_timeout"),
+            AirflowTaskTerminated("Task received SIGTERM signal"),
+            KeyboardInterrupt(),
+        ],
+        ids=["task_timeout", "sigterm", "keyboard_interrupt"],
+    )
+    def test_an_interrupted_attempt_is_not_pushed(self, exc):
+        """A stop that cuts the request short is not held back by a push."""
+        hook = _make_hook_with_loki()
+
+        with patch("requests.post", side_effect=exc):
+            with pytest.raises(type(exc)) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+
+        hook._loki.push.assert_not_called()
+        assert excinfo.value.args == exc.args
+
 
 # ---------------------------------------------------------------------------
 # Test behaviour invariant: diagnostics never change what get_calls does
