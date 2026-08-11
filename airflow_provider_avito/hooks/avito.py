@@ -5,10 +5,15 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 import requests
 from airflow.exceptions import AirflowException
 from airflow.hooks.base import BaseHook
+
+if TYPE_CHECKING:
+    from airflow_provider_avito.hooks.loki import LokiClient
 
 log = logging.getLogger(__name__)
 
@@ -275,6 +280,76 @@ def _decoder_position(exc: BaseException) -> str | None:
     return _truncate(text)
 
 
+def _new_event(
+    *,
+    offset: int,
+    datetime_from: str,
+    attempt: int,
+    max_attempts: int,
+    account_id: str | None,
+) -> dict:
+    """Return a diagnostic event with every field of the schema present.
+
+    The full field list of schema version 1 lives here: fields the attempt has
+    yet to determine start as ``None``, so the key set of a pushed event is the
+    same whatever happens to the request.
+    """
+    return {
+        "schema_version": 1,
+        "outcome": _OUTCOME_UNKNOWN,
+        "offset": offset,
+        "date_time_from": datetime_from,
+        "attempt": attempt,
+        "max_attempts": max_attempts,
+        "account_id": account_id,
+        "sent_at": datetime.now(timezone.utc).isoformat(),
+        "http_status": None,
+        "duration_ms": None,
+        "calls_count": None,
+        "calls_shape_ok": None,
+        "payload_kind": None,
+        "error_code": None,
+        "error_message": None,
+        "exception_type": None,
+        "exception_message": None,
+        "rate_limit_limit": None,
+        "rate_limit_remaining": None,
+    }
+
+
+def _classify_ok_body(event: dict, data: object) -> None:
+    """Describe an HTTP-200 body on *event*: counts, shape and the outcome so far.
+
+    Runs before the caller reads anything out of the body, so the attempt is
+    already classified when a non-dict body makes ``data.get`` raise.  Mutates
+    the event only — it never raises and never decides anything.
+    """
+    (
+        event["calls_count"],
+        event["calls_shape_ok"],
+        event["payload_kind"],
+    ) = _summarize_calls(data)
+    if event["payload_kind"] == "non_dict":
+        event["outcome"] = "unexpected_error"
+    else:
+        # `success` covers a well-formed page (including an empty one, meaning
+        # "no calls in this period"); `empty_shape` flags a body in which no
+        # `calls` list of dicts was recognised, and `payload_kind` says whether
+        # get_calls reads it as an empty page or fails on it.
+        event["outcome"] = "success" if event["calls_shape_ok"] else "empty_shape"
+
+
+def _stamp_duration(event: dict, started: float) -> None:
+    """Record how long the request took, in milliseconds since *started*."""
+    event["duration_ms"] = round((time.monotonic() - started) * 1000)
+
+
+def _record_rate_limit(event: dict, resp: requests.Response) -> None:
+    """Copy the two rate-limit headers Avito documents for 429 onto *event*, bounded."""
+    event["rate_limit_limit"] = _bounded_header(resp.headers.get("X-RateLimit-Limit"))
+    event["rate_limit_remaining"] = _bounded_header(resp.headers.get("X-RateLimit-Remaining"))
+
+
 def _record_exception(event: dict, exc: BaseException) -> None:
     """Stamp the exception's type onto *event*, keeping the first one recorded.
 
@@ -379,12 +454,21 @@ class AvitoHook(BaseHook):
     conn_type = "http"
     hook_name = "Avito CPA API"
 
-    def __init__(self, avito_conn_id: str = default_conn_name, account_id: str | None = None) -> None:
+    def __init__(
+        self,
+        avito_conn_id: str = default_conn_name,
+        account_id: str | None = None,
+        loki: LokiClient | None = None,
+    ) -> None:
         super().__init__()
         self.avito_conn_id = avito_conn_id
         self.account_id = account_id
         self._token: str | None = None
         self._credentials: tuple[str, str] | None = None
+        #: Optional diagnostics sink; ``None`` disables event emission entirely.
+        self._loki = loki
+        #: The account id diagnostic events report, refreshed by every ``get_calls``.
+        self._resolved_account_id: str | None = None
 
     def _get_credentials(self) -> tuple[str, str]:
         """Return (client_id, client_secret) for the configured account."""
@@ -453,6 +537,16 @@ class AvitoHook(BaseHook):
 
         On HTTP-200 responses with a non-empty ``response["error"]`` field,
         raises AirflowException.
+
+        Every attempt emits exactly one diagnostic event to ``self._loki`` when
+        a client is configured. The event records what happened and never
+        affects control flow: emission lives in ``finally`` and the push is
+        contracted to absorb every diagnostics failure.
+
+        The event's ``account_id`` is ``self._resolved_account_id`` — the value
+        the most recent ``get_calls`` resolved. A direct call to this method
+        reports ``None`` there, which is acceptable for a diagnostic field and
+        keeps the request path free of a connection read that can raise.
         """
         url = "https://api.avito.ru/cpa/v2/callsByTime"
         headers = {
@@ -464,36 +558,98 @@ class AvitoHook(BaseHook):
             "limit": _PAGE_LIMIT,
             "offset": offset,
         }
+        max_attempts = len(_BACKOFF_DELAYS) + 1
 
-        for attempt in range(len(_BACKOFF_DELAYS) + 1):
-            try:
-                resp = requests.post(url, json=body, headers=headers, timeout=30)
-            except requests.RequestException as e:
-                raise AirflowException(f"Request to {url} failed: {e}") from e
-
-            if resp.status_code == 200:
-                data = resp.json()
-                error = data.get("error")
-                if error:
-                    raise AirflowException(
-                        f"Avito API returned HTTP-200 with error: {error}"
-                    )
-                return data
-
-            if resp.status_code == 401:
-                raise _AvitoAuthError("Avito API returned 401 Unauthorized")
-
-            if resp.status_code in _RETRY_STATUSES:
-                if attempt < len(_BACKOFF_DELAYS):
-                    time.sleep(_BACKOFF_DELAYS[attempt])
-                    continue
-                raise AirflowException(
-                    f"Avito API returned {resp.status_code} for {url} (attempt {attempt + 1})"
-                )
-
-            raise AirflowException(
-                f"Avito API error {resp.status_code} for {url}: {resp.text[:200]}"
+        for attempt in range(max_attempts):
+            event = _new_event(
+                offset=offset,
+                datetime_from=datetime_from,
+                attempt=attempt + 1,
+                max_attempts=max_attempts,
+                account_id=self._resolved_account_id,
             )
+            started = time.monotonic()
+            retry_delay: float | None = None  # set only for a non-final retryable response
+            try:
+                try:
+                    resp = requests.post(url, json=body, headers=headers, timeout=30)
+                except requests.RequestException as e:
+                    _stamp_duration(event, started)
+                    event["outcome"] = "network_error"
+                    _record_exception(event, e)
+                    raise AirflowException(f"Request to {url} failed: {e}") from e
+
+                _stamp_duration(event, started)
+                event["http_status"] = resp.status_code
+
+                if resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                    except ValueError as e:  # JSONDecodeError subclasses ValueError
+                        event["outcome"] = "invalid_json"
+                        event["exception_message"] = _decoder_position(e)
+                        raise  # bare re-raise: the caller sees the same exception
+
+                    _classify_ok_body(event, data)
+
+                    error = data.get("error")
+                    if error:
+                        event["outcome"] = "api_error"
+                        event["error_code"], event["error_message"] = _summarize_error(error)
+                        raise AirflowException(
+                            f"Avito API returned HTTP-200 with error: {error}"
+                        )
+                    return data
+
+                if resp.status_code == 401:
+                    event["outcome"] = "auth_error"
+                    raise _AvitoAuthError("Avito API returned 401 Unauthorized")
+
+                if resp.status_code == 429:
+                    _record_rate_limit(event, resp)
+
+                if resp.status_code in _RETRY_STATUSES:
+                    event["outcome"] = "retryable_error"
+                    if attempt < max_attempts - 1:
+                        retry_delay = _BACKOFF_DELAYS[attempt]
+                    else:
+                        raise AirflowException(
+                            f"Avito API returned {resp.status_code} for {url} "
+                            f"(attempt {attempt + 1})"
+                        )
+                else:
+                    event["outcome"] = "http_error"
+                    raise AirflowException(
+                        f"Avito API error {resp.status_code} for {url}: {resp.text[:200]}"
+                    )
+            except BaseException as e:
+                # Safety net: record what escaped, then let the original exception
+                # through untouched — type, message and traceback are the caller's
+                # contract. `BaseException` so that an interrupted attempt is
+                # classified too: the push in `finally` runs for those as well, and
+                # `outcome` must never reach Loki as the placeholder "unknown".
+                _record_exception(event, e)
+                if event["outcome"] == _OUTCOME_UNKNOWN:
+                    event["outcome"] = "unexpected_error"
+                raise
+            finally:
+                if self._loki is not None:
+                    try:
+                        self._loki.push(event)
+                    except Exception as push_error:
+                        # Defense in depth: a raise here would replace the exception
+                        # in flight. The type, not the text or a traceback — an
+                        # unexpected push failure can carry the environment's proxy
+                        # URL, credentials included. Task-control interruptions
+                        # derive from BaseException and travel on (see CONTEXT.md).
+                        log.debug(
+                            "Diagnostic push raised %s; ignoring",
+                            type(push_error).__name__,
+                        )
+
+            # Reached only on the non-final retryable-status branch: the event is
+            # already pushed, so a Loki outage never delays its visibility.
+            time.sleep(retry_delay)
 
     # ------------------------------------------------------------------
     # Status mapping
@@ -625,6 +781,7 @@ class AvitoHook(BaseHook):
         record.
         """
         account_id = self._resolve_account_id()
+        self._resolved_account_id = account_id  # the value diagnostic events report
         datetime_from = date_from + "T00:00:00+03:00"
         limit = _PAGE_LIMIT
         offset = 0
