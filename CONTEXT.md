@@ -58,6 +58,42 @@ call-record field names (`account_id` first). Single source of truth shared acro
 - `AvitoCallsOperator._CSV_FIELDS` — derived as `list(CALL_FIELDS)` so CSV
   column order matches exactly.
 
+### `LokiClient.push(event: dict) -> None`
+`hooks/loki.py`. The only exit through which diagnostic events leave the
+process. Best-effort by design: **every diagnostics failure is absorbed**, the
+whole body sitting in one `try/except Exception`, because `_make_request` calls
+it from a `finally` block where a raise would replace the exception in flight.
+Only the response status is read — the push is issued with `stream=True` and
+closed, so a large or slow body is dropped at the socket. The first failure of any
+kind — unusable connection, misconfigured credentials, network error, unexpected
+status — logs a single WARNING and disables the client for its lifetime
+(circuit breaker), so an unreachable Loki costs one timeout per task rather than
+one per HTTP attempt. Injected into `AvitoHook` as `loki=`; `None` means the
+diagnostics are off and nothing is constructed or sent.
+
+Interruptions of the task itself are outside that guard and travel on:
+`KeyboardInterrupt`, `SystemExit`, `AirflowTaskTimeout` and
+`AirflowTaskTerminated` derive from `BaseException`, so neither `push` nor the
+`finally` block in `_make_request` catches them. They mean the task is being
+stopped rather than that Loki failed, and the alarm and the signal fire once —
+absorbing one would keep the task alive past the moment it must die.
+
+Not thread-safe, deliberately — the same model as the rest of `AvitoHook`'s
+state (`_token`, `_credentials`). One operator run constructs one client and
+pushes through it sequentially: every page of the pagination and both sides of a
+401 refresh share that instance.
+
+The event is an allowlist of scalar fields assembled in `_make_request`
+(`hooks/avito.py`), bounded by `_truncate` / `_bounded_header` and classified by
+`_summarize_calls` / `_summarize_error`. Raw response bodies, call records, the
+API `error` object as a whole, and exception texts built from either of them
+stay inside the hook — `_record_exception` deliberately records only the
+exception's type. The one free-text field a parse failure fills,
+`exception_message`, is worded from `_DECODER_MESSAGES` — an allowlist of the
+standard decoder's own literals — plus a position; a message the decoder worded
+any other way becomes `<other decoder message>`, since the pure-Python scanner
+formats some of its messages around a character taken from the document.
+
 ## Error policies
 | Call-site | Policy |
 |---|---|
@@ -66,3 +102,4 @@ call-record field names (`account_id` first). Single source of truth shared acro
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |
 | `_request_calls_page` | raises `AirflowException` on second consecutive 401; other HTTP errors propagate from `_make_request` |
 | `_resolve_account_id` | a connection-read error propagates and aborts the export (never a silent `None`) |
+| `LokiClient.push` | catch-all → one WARNING, then permanently disabled. Diagnostics observe control flow, never steer it: every exception leaving `_make_request` keeps its type, message and `__cause__`, and a push failure changes neither. The one observable cost is wall-clock — the push is synchronous with a 2 s connect and 3 s read timeout, so an unresponsive Loki holds a single attempt for ~5 s before the circuit breaker fires; the read half bounds the quiet between bytes rather than the whole exchange, so a dribbling answer can hold it longer |
