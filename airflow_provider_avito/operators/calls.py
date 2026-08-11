@@ -10,6 +10,7 @@ from typing import TypedDict
 from airflow.models import BaseOperator
 
 from airflow_provider_avito.hooks.avito import AvitoHook, CALL_FIELDS
+from airflow_provider_avito.hooks.loki import LokiClient
 
 _OUTPUT_FORMATS = ("json", "csv")
 
@@ -24,7 +25,7 @@ _CSV_FIELDS = list(CALL_FIELDS)
 
 
 class AvitoCallsOperator(BaseOperator):
-    template_fields = ("date_from", "date_to", "avito_conn_id")
+    template_fields = ("date_from", "date_to", "avito_conn_id", "loki_conn_id")
     ui_color = "#e8f4fd"
 
     def __init__(
@@ -37,6 +38,7 @@ class AvitoCallsOperator(BaseOperator):
         output_format: str = "json",
         account_id: str | None = None,
         add_snapshot_ts: bool = False,
+        loki_conn_id: str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -49,6 +51,7 @@ class AvitoCallsOperator(BaseOperator):
         self.output_format = output_format
         self.account_id = account_id
         self.add_snapshot_ts = add_snapshot_ts
+        self.loki_conn_id = loki_conn_id
 
     def _build_path(self, run_id: str, date: str, account_id: str | None = None) -> str:
         safe_run_id = re.sub(r"[^\w-]", "_", run_id)
@@ -69,8 +72,33 @@ class AvitoCallsOperator(BaseOperator):
                 writer.writeheader()
                 writer.writerows(records)
 
+    def _build_loki_client(self, context) -> LokiClient | None:
+        """Return the diagnostics sink for this run, or ``None`` when it is off.
+
+        Diagnostics are opt-in, and an unset ``loki_conn_id`` — including a
+        template that renders empty — leaves them off: nothing is constructed
+        and the task context is not read beyond what the export itself needs.
+        """
+        if not self.loki_conn_id:
+            return None
+        ti = context["ti"]
+        return LokiClient(
+            conn_id=self.loki_conn_id,
+            context={
+                "dag_id": self.dag_id,
+                "task_id": self.task_id,
+                "dag_run_id": context["run_id"],
+                "try_number": ti.try_number,
+                "map_index": ti.map_index,
+            },
+        )
+
     def execute(self, context) -> list[CallRecord]:
-        hook = AvitoHook(avito_conn_id=self.avito_conn_id, account_id=self.account_id)
+        hook = AvitoHook(
+            avito_conn_id=self.avito_conn_id,
+            account_id=self.account_id,
+            loki=self._build_loki_client(context),
+        )
         calls = hook.get_calls(self.date_from, self.date_to)
 
         snapshot_ts = (

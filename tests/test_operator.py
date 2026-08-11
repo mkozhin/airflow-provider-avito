@@ -29,8 +29,21 @@ def _make_operator(**kwargs) -> AvitoCallsOperator:
     return AvitoCallsOperator(**defaults)
 
 
-def _make_context(run_id: str = "manual__2026-06-01T00:00:00+00:00") -> dict:
-    return {"run_id": run_id, "dag_run": SimpleNamespace(start_date=datetime(2026, 6, 1, 12, 0, 0))}
+def _make_context(
+    run_id: str = "manual__2026-06-01T00:00:00+00:00",
+    ti: SimpleNamespace | None = None,
+) -> dict:
+    context = {
+        "run_id": run_id,
+        "dag_run": SimpleNamespace(start_date=datetime(2026, 6, 1, 12, 0, 0)),
+    }
+    if ti is not None:
+        context["ti"] = ti
+    return context
+
+
+def _make_ti(try_number: int = 2, map_index: int = -1) -> SimpleNamespace:
+    return SimpleNamespace(try_number=try_number, map_index=map_index)
 
 
 def _make_record(date: str, call_id: int = 1, account_id: str | None = "acc1") -> dict:
@@ -267,7 +280,54 @@ def test_operator_passes_account_id_to_hook(tmp_path):
         mock_instance = MockHook.return_value
         mock_instance.get_calls.return_value = []
         op.execute(_make_context())
-    MockHook.assert_called_once_with(avito_conn_id="avito_test", account_id="my_acc")
+    MockHook.assert_called_once_with(avito_conn_id="avito_test", account_id="my_acc", loki=None)
+
+
+def test_loki_conn_id_in_template_fields():
+    assert "loki_conn_id" in AvitoCallsOperator.template_fields
+
+
+def test_operator_builds_loki_client_when_conn_id_set(tmp_path):
+    """loki_conn_id set → a LokiClient is built with the correlation context and handed to the hook."""
+    op = _make_operator(base_dir=str(tmp_path), account_id="my_acc", loki_conn_id="loki_test")
+    context = _make_context(run_id="manual__run", ti=_make_ti(try_number=3, map_index=7))
+
+    with patch("airflow_provider_avito.operators.calls.LokiClient") as MockLoki:
+        with patch("airflow_provider_avito.operators.calls.AvitoHook") as MockHook:
+            MockHook.return_value.get_calls.return_value = []
+            op.execute(context)
+
+    MockLoki.assert_called_once_with(
+        conn_id="loki_test",
+        context={
+            # Unattached to a DAG, BaseOperator.dag_id falls back to this.
+            "dag_id": f"adhoc_{op.owner}",
+            "task_id": "test_task",
+            "dag_run_id": "manual__run",
+            "try_number": 3,
+            "map_index": 7,
+        },
+    )
+    MockHook.assert_called_once_with(
+        avito_conn_id="avito_test", account_id="my_acc", loki=MockLoki.return_value
+    )
+
+
+def test_operator_without_loki_conn_id_builds_no_client(tmp_path):
+    """Default (no loki_conn_id): no LokiClient, loki=None, and context["ti"] is never read."""
+    op = _make_operator(base_dir=str(tmp_path))
+    assert op.loki_conn_id is None
+    context = _make_context()
+    assert "ti" not in context
+
+    with patch("airflow_provider_avito.operators.calls.LokiClient") as MockLoki:
+        with patch("airflow_provider_avito.operators.calls.AvitoHook") as MockHook:
+            MockHook.return_value.get_calls.return_value = []
+            result = op.execute(context)
+
+    assert result == []
+    MockLoki.assert_not_called()
+    assert MockHook.call_args.kwargs["loki"] is None
 
 
 def test_operator_drops_records_with_date_none(tmp_path):
