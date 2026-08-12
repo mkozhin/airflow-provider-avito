@@ -28,6 +28,21 @@ _TEXT_LIMIT = 300
 #: Character budget for a response header value copied into an event.
 _HEADER_LIMIT = 32
 
+#: Character budget for a raw response body copied into an event.
+_BODY_LIMIT = 32768
+
+#: Marks a body cut to :data:`_BODY_LIMIT`; counted against the same budget.
+#: Spelled out rather than the bare ellipsis :func:`_truncate` uses: on a 32 KB
+#: body a single character would not read as a deliberate cut.
+_TRUNCATED_SUFFIX = "…[truncated]"
+
+#: Stands in for the live token where a response echoes it back.
+_TOKEN_REDACTED = "<token>"
+
+#: Characters of a bearer token kept at each end of its masked form.
+_TOKEN_HEAD = 6
+_TOKEN_TAIL = 4
+
 #: Outcome a diagnostic event carries until the attempt determines its own.
 #: It never reaches Loki: the safety net in ``_make_request`` replaces it.
 _OUTCOME_UNKNOWN = "unknown"
@@ -146,6 +161,20 @@ def _redact(entry: object) -> object:
     if not isinstance(entry, dict):
         return entry
     return {k: ("***" if k in ("client_id", "client_secret") else v) for k, v in entry.items()}
+
+
+def _mask_token(token: object) -> str:
+    """Return a bearer token reduced to its ends, enough to tell tokens apart.
+
+    Only a value of exactly ``str`` is described at all: a subclass owns the
+    length and slicing used below, and anything else would have to be rendered
+    through code of its own.  A token no longer than the two ends together is
+    replaced whole, so a short one never appears in full.  Runs while a
+    diagnostic event is assembled, so it never raises.
+    """
+    if type(token) is not str or len(token) <= _TOKEN_HEAD + _TOKEN_TAIL:
+        return "***"
+    return f"{token[:_TOKEN_HEAD]}…{token[-_TOKEN_TAIL:]}"
 
 
 def _truncate(value: str, limit: int = _TEXT_LIMIT) -> str:

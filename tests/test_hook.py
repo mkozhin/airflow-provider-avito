@@ -12,11 +12,14 @@ from airflow.models import Connection
 
 from airflow_provider_avito.hooks.avito import (
     CALL_FIELDS,
+    _TOKEN_HEAD,
+    _TOKEN_TAIL,
     Account,
     AvitoHook,
     _AvitoAuthError,
     _bounded_header,
     _decoder_position,
+    _mask_token,
     _record_exception,
     _summarize_calls,
     _summarize_error,
@@ -967,6 +970,58 @@ class TestSummarizeCalls:
         assert _summarize_calls(Weird()) == (None, False, "non_dict")
         # get_calls raises on such a value too, so it belongs to the loud label.
         assert _summarize_calls({"calls": Unbooleanable()}) == (None, False, "calls_non_list")
+
+
+# ---------------------------------------------------------------------------
+# Test _mask_token
+# ---------------------------------------------------------------------------
+
+
+class TestMaskToken:
+    def test_long_token_keeps_both_ends(self):
+        result = _mask_token("eyJhbGciOiJIUzI1NiJ9c4f2")
+
+        assert result == "eyJhbG…c4f2"
+
+    def test_a_token_as_long_as_the_two_ends_is_replaced_whole(self):
+        token = "a" * (_TOKEN_HEAD + _TOKEN_TAIL)
+
+        assert _mask_token(token) == "***"
+
+    def test_a_shorter_token_is_replaced_whole(self):
+        assert _mask_token("short") == "***"
+
+    def test_empty_string_is_replaced_whole(self):
+        assert _mask_token("") == "***"
+
+    @pytest.mark.parametrize("value", [None, 12345678901234, ["tok"], b"token-bytes-here"])
+    def test_a_non_str_value_is_replaced_whole(self, value):
+        assert _mask_token(value) == "***"
+
+    def test_a_value_whose_rendering_raises_is_replaced_whole(self):
+        """The type is read off the class; the value's own methods stay uncalled."""
+
+        class Hostile:
+            def __str__(self) -> str:
+                raise RuntimeError("nope")
+
+            def __len__(self) -> int:
+                raise RuntimeError("nope")
+
+        assert _mask_token(Hostile()) == "***"
+
+    def test_a_str_subclass_is_replaced_whole(self):
+        """Only exactly ``str`` is described — a subclass owns length and slicing."""
+        assert _mask_token(_HostileStr("eyJhbGciOiJIUzI1NiJ9c4f2")) == "***"
+
+    def test_the_middle_of_the_token_is_gone(self):
+        token = "eyJhbG" + "MIDDLE-OF-THE-SECRET" + "c4f2"
+
+        result = _mask_token(token)
+
+        assert "MIDDLE-OF-THE-SECRET" not in result
+        assert token not in result
+        assert len(result) == _TOKEN_HEAD + 1 + _TOKEN_TAIL
 
 
 # ---------------------------------------------------------------------------
