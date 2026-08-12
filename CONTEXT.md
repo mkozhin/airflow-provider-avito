@@ -47,7 +47,13 @@ Private method that owns the full **auth-lifecycle** for one callsByTime page:
   hook instance regardless of page count.
 - Caches the OAuth token via `_get_token`.
 - On HTTP 401 (`_AvitoAuthError`): resets `self._token`, fetches a fresh token,
-  retries exactly once. Second 401 → `AirflowException`.
+  retries exactly once with `after_refresh=True`. Second 401 → `AirflowException`.
+
+`after_refresh` is the one thing the auth cycle tells the diagnostic event: both
+calls report `attempt = 1`, so the flag is what keeps them apart in Loki and what
+makes the second 401 an `error` while the first stays a `warn`. It describes
+which of the two calls this is, not how it ended — a refresh that worked and one
+that did not both carry `true` in the second event.
 
 `get_calls` delegates all auth concerns here; its loop is pure pagination.
 
@@ -69,7 +75,10 @@ kind — unusable connection, misconfigured credentials, network error, unexpect
 status — logs a single WARNING and disables the client for its lifetime
 (circuit breaker), so an unreachable Loki costs one timeout per task rather than
 one per HTTP attempt. Injected into `AvitoHook` as `loki=`; `None` means the
-diagnostics are off and nothing is constructed or sent.
+diagnostics are off: the event is still assembled and classified along the
+request path, but nothing leaves the process. The two fields that cost something
+to fill — `level` and `response_body` — are filled inside the guard that
+precedes the push, so with `loki=None` the response body is never read.
 
 Interruptions of the task itself are outside that guard and travel on:
 `KeyboardInterrupt`, `SystemExit`, `AirflowTaskTimeout` and
@@ -86,16 +95,42 @@ state (`_token`, `_credentials`). One operator run constructs one client and
 pushes through it sequentially: every page of the pagination and both sides of a
 401 refresh share that instance.
 
-The event is an allowlist of scalar fields assembled in `_make_request`
-(`hooks/avito.py`), bounded by `_truncate` / `_bounded_header` and classified by
-`_summarize_calls` / `_summarize_error`. Raw response bodies, call records, the
-API `error` object as a whole, and exception texts built from either of them
-stay inside the hook — `_record_exception` deliberately records only the
+The event is a fixed key set assembled in `_make_request` (`hooks/avito.py`),
+its schema version currently `2`. Most of it is scalars, bounded by `_truncate` /
+`_bounded_header` and classified by `_summarize_calls` / `_summarize_error`; two
+keys hold nested objects — `request_headers` and `request_body`, the request as
+it went out — which `| json` in LogQL flattens with an underscore
+(`request_body_offset`, `request_headers_Authorization`).
+
+`_event_level` decides the event's `level` and, by the same table, its content
+policy: an intelligible answer (records on the page, or the empty page that ends
+pagination) stays `info` and its body is never read, while every other level
+sends `response_body` — the answer as it came, bounded to `_BODY_LIMIT` by
+`_bounded_body`. Moving a row between levels changes what leaves the process, not
+only how Grafana colours it. Treat a body that travels as arbitrary sensitive
+data: the `error.details` shape carries phone numbers and recording URLs, and an
+anomalous answer that still holds recognised records sends those records too.
+
+The bearer token is the one secret the event keeps out, and in the two channels
+the provider owns: `_mask_token` reduces it to `Bearer <head>…<tail>` in
+`request_headers`, and `_bounded_body` replaces it with `<token>` wherever the
+answer echoed it. Fields derived from the server's own words — `error_message`
+and `rate_limit_*` — are bounded but not redacted: a token the API writes into
+`error.message` reaches the event. That is a deliberate boundary — such a message
+answers a request made with that same token, which by then has usually been
+rejected.
+
+Exception texts stay inside the hook: they are written for the task log and
+render the API `error` object whole, a slice of the body, or the environment's
+proxy URL with its credentials, so `_record_exception` records only the
 exception's type. The one free-text field a parse failure fills,
 `exception_message`, is worded from `_DECODER_MESSAGES` — an allowlist of the
 standard decoder's own literals — plus a position; a message the decoder worded
 any other way becomes `<other decoder message>`, since the pure-Python scanner
 formats some of its messages around a character taken from the document.
+`_summarize_error` and `_decoder_position` remain structured, queryable fields;
+where the body travels beside them, structure is what they provide, not
+confidentiality.
 
 ## Error policies
 | Call-site | Policy |

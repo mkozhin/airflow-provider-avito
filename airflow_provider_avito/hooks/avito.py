@@ -330,9 +330,11 @@ def _decoder_position(exc: BaseException) -> str | None:
     Only :class:`json.JSONDecodeError` is described, and only through wording
     this module chose in advance: the message is copied when it is one of the
     literals in :data:`_DECODER_MESSAGES` and replaced by
-    :data:`_DECODER_MESSAGE_OTHER` otherwise, so no character of the parsed
-    document can reach the event through the text.  The coordinates are counted
-    in the document and carry nothing from it.  Any other ``ValueError`` — a
+    :data:`_DECODER_MESSAGE_OTHER` otherwise, so ``exception_message`` stays a
+    description of the failure rather than a quote from the document.  The
+    document itself reaches the event through ``response_body``, where it is
+    bounded and has the token cut out.  The coordinates are counted in the
+    document and carry nothing from it.  Any other ``ValueError`` — a
     third-party decoder, a response object of unknown provenance — may quote
     what it was parsing and is left to ``exception_type`` alone.
 
@@ -462,10 +464,14 @@ def _record_rate_limit(event: dict, resp: requests.Response) -> None:
 def _record_exception(event: dict, exc: BaseException) -> None:
     """Stamp the exception's type onto *event*, keeping the first one recorded.
 
-    Only the type: exception texts reaching this point embed the API's ``error``
-    object, a slice of the raw response body, or — for network failures — the
-    environment's proxy URL, credentials included.  The event's allowlist keeps
-    all of that out of Loki.  The one outcome whose text is safe by construction
+    Only the type: exception texts reaching this point are assembled for a human
+    reading the task log, and they embed the API's ``error`` object, a slice of
+    the raw response body, or — for network failures — the environment's proxy
+    URL, credentials included.  The event describes the same failure through
+    fields it builds itself: ``error_code`` and ``error_message`` from the API's
+    ``error`` object, ``response_body`` from a bounded slice of the answer with
+    the token cut out, and the type alone for a network failure, where there is
+    no response at all.  The one outcome whose text is safe by construction
     (``invalid_json``) fills ``exception_message`` itself.
     """
     if event["exception_type"] is None:
@@ -655,9 +661,12 @@ class AvitoHook(BaseHook):
         describes the call, not its result, and never touches control flow.
 
         Every attempt emits exactly one diagnostic event to ``self._loki`` when
-        a client is configured. The event records what happened and never
-        affects control flow: emission lives in ``finally`` and the push is
-        contracted to absorb every diagnostics failure.
+        a client is configured. The event carries how the attempt went, the
+        request as it went out with the bearer token masked, and — whenever
+        :func:`_event_level` rates the answer as anything but ``info`` — the raw
+        response body, bounded and with the token cut out. It never affects
+        control flow: emission lives in ``finally`` and the push is contracted
+        to absorb every diagnostics failure.
 
         The event's ``account_id`` is ``self._resolved_account_id`` — the value
         the most recent ``get_calls`` resolved. A direct call to this method

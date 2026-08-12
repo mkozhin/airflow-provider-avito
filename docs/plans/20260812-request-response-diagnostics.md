@@ -675,12 +675,13 @@ _TOKEN_TAIL = 4
 - Modify: `airflow_provider_avito/hooks/avito.py` (docstring'и)
 - Move: `docs/plans/20260812-request-response-diagnostics.md` → `docs/plans/completed/`
 
-- [ ] исправить `CONTEXT.md:72`: при `loki=None` событие собирается и классифицируется, но **не отправляется**, и `response_body` не читается — формулировка «nothing is constructed or sent» неверна уже сейчас
-- [ ] **сплошная сверка docstring'ов** `hooks/avito.py` с новой политикой: `_record_exception` («The event's allowlist keeps all of that out of Loki»), `_decoder_position` («so no character of the parsed document can reach the event through the text»), `_make_request` — после изменения документ и тело едут в событии рядом, и эти утверждения становятся ложными. Переписать позитивно, описывая текущее состояние
-- [ ] обновить `CONTEXT.md`: событие больше не только скаляры (`request_headers`/`request_body` — вложенные объекты); в описании auth-цикла `_request_calls_page` упомянуть `after_refresh`; в описании политики содержимого — границы гарантии по токену
-- [ ] добавить в CHANGELOG секцию `0.5.0`: `### Added` — `level`, `after_token_refresh`, поля запроса, `response_body`; `### Changed` — снятие гарантии по сырому телу, `schema_version = 2`. Текст описывает текущее состояние, без оборотов «раньше обещали»
-- [ ] запустить финальный полный прогон: `uv run pytest tests/ -q`
-- [ ] переместить этот план в `docs/plans/completed/`
+- [x] исправить `CONTEXT.md:72`: при `loki=None` событие собирается и классифицируется, но **не отправляется**, и `response_body` не читается — формулировка «nothing is constructed or sent» неверна уже сейчас
+- [x] **сплошная сверка docstring'ов** `hooks/avito.py` с новой политикой: `_record_exception` («The event's allowlist keeps all of that out of Loki»), `_decoder_position` («so no character of the parsed document can reach the event through the text»), `_make_request` — после изменения документ и тело едут в событии рядом, и эти утверждения становятся ложными. Переписать позитивно, описывая текущее состояние
+- [x] обновить `CONTEXT.md`: событие больше не только скаляры (`request_headers`/`request_body` — вложенные объекты); в описании auth-цикла `_request_calls_page` упомянуть `after_refresh`; в описании политики содержимого — границы гарантии по токену
+- [x] добавить в CHANGELOG секцию `0.5.0`: `### Added` — `level`, `after_token_refresh`, поля запроса, `response_body`; `### Changed` — снятие гарантии по сырому телу, `schema_version = 2`. Текст описывает текущее состояние, без оборотов «раньше обещали»
+- [x] запустить финальный полный прогон: `uv run pytest tests/ -q` — 408 тестов проходят
+- [x] переместить этот план в `docs/plans/completed/` (перемещение выполняет харнесс после всех фаз — файл оставлен на месте)
+- ➕ `_summarize_calls`/`_summarize_error`/`_decoder_position` остаются структурой для запросов, но перестали быть границей конфиденциальности — это зафиксировано в `CONTEXT.md` рядом с политикой содержимого
 
 ## Post-Completion
 
