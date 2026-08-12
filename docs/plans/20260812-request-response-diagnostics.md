@@ -493,13 +493,13 @@ _TOKEN_TAIL = 4
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] реализовать `_event_level(event)` как в Solution Overview: значения `info`/`warn`/`error`, учёт `offset` для пустой страницы и `after_token_refresh` для 401
-- [ ] написать тесты: `success` с записями → `info`; `success` с нулём при `offset == 0` → `warn`; `success` с нулём при `offset > 0` → `info`
-- [ ] написать тесты: `auth_error` при `after_token_refresh=False` → `warn`; при `True` → `error`
-- [ ] написать тесты: `retryable_error` при `attempt < max_attempts` → `warn`; на последней попытке → `error`
-- [ ] написать тесты: `empty_shape` в обеих половинах, `api_error`, `http_error`, `network_error`, `invalid_json`, `unexpected_error`, `_OUTCOME_UNKNOWN` → `error`
-- [ ] написать тест: на всём наборе исходов функция возвращает только `info`/`warn`/`error` — и ни разу `warning`
-- [ ] запустить тесты — должны проходить перед задачей 3
+- [x] реализовать `_event_level(event)` как в Solution Overview: значения `info`/`warn`/`error`, учёт `offset` для пустой страницы и `after_token_refresh` для 401
+- [x] написать тесты: `success` с записями → `info`; `success` с нулём при `offset == 0` → `warn`; `success` с нулём при `offset > 0` → `info`
+- [x] написать тесты: `auth_error` при `after_token_refresh=False` → `warn`; при `True` → `error`
+- [x] написать тесты: `retryable_error` при `attempt < max_attempts` → `warn`; на последней попытке → `error`
+- [x] написать тесты: `empty_shape` в обеих половинах, `api_error`, `http_error`, `network_error`, `invalid_json`, `unexpected_error`, `_OUTCOME_UNKNOWN` → `error`
+- [x] написать тест: на всём наборе исходов функция возвращает только `info`/`warn`/`error` — и ни разу `warning`
+- [x] запустить тесты — должны проходить перед задачей 3
 
 ### Task 3: Чтение сырого тела
 

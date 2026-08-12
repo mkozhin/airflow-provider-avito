@@ -313,6 +313,33 @@ def _decoder_position(exc: BaseException) -> str | None:
     return _truncate(text)
 
 
+def _event_level(event: dict) -> str:
+    """Return the severity of a finished attempt: ``info``, ``warn`` or ``error``.
+
+    Answers "is the answer intelligible, and is there still hope", not "did the
+    task fail": a body in which no ``calls`` list was recognised is an error even
+    when the export reads it as an empty page.
+
+    An empty page past the first one is how pagination ends, so it is routine;
+    an empty first page means the period holds no calls at all.  A 401 before the
+    token refresh is the token expiring, which fixes itself; a 401 after it means
+    access did not come back.  A retryable status still has an attempt left is a
+    warning; the last one is a failure.
+
+    Reads the event's own keys, so it runs on an event this module assembled.
+    """
+    outcome = event["outcome"]
+    if outcome == "success":
+        if event["calls_count"]:
+            return "info"
+        return "warn" if event["offset"] == 0 else "info"
+    if outcome == "auth_error":
+        return "error" if event["after_token_refresh"] else "warn"
+    if outcome == "retryable_error" and event["attempt"] < event["max_attempts"]:
+        return "warn"
+    return "error"
+
+
 def _new_event(
     *,
     offset: int,

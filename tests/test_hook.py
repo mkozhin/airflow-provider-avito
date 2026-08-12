@@ -12,6 +12,7 @@ from airflow.models import Connection
 
 from airflow_provider_avito.hooks.avito import (
     CALL_FIELDS,
+    _OUTCOME_UNKNOWN,
     _TOKEN_HEAD,
     _TOKEN_TAIL,
     Account,
@@ -19,6 +20,7 @@ from airflow_provider_avito.hooks.avito import (
     _AvitoAuthError,
     _bounded_header,
     _decoder_position,
+    _event_level,
     _mask_token,
     _record_exception,
     _summarize_calls,
@@ -1321,6 +1323,118 @@ class TestDecoderPosition:
             resp.json()
 
         assert _decoder_position(excinfo.value) == expected
+
+
+# ---------------------------------------------------------------------------
+# Test _event_level
+# ---------------------------------------------------------------------------
+
+#: Every outcome an attempt can end with, including the placeholder the safety
+#: net in ``_make_request`` replaces.
+_ALL_OUTCOMES = (
+    "success",
+    "empty_shape",
+    "api_error",
+    "auth_error",
+    "http_error",
+    "network_error",
+    "invalid_json",
+    "retryable_error",
+    "unexpected_error",
+    _OUTCOME_UNKNOWN,
+)
+
+
+def _level_event(outcome: str, **overrides) -> dict:
+    """An event carrying exactly the keys ``_event_level`` reads."""
+    event = {
+        "outcome": outcome,
+        "calls_count": None,
+        "offset": 0,
+        "after_token_refresh": False,
+        "attempt": 1,
+        "max_attempts": 3,
+    }
+    event.update(overrides)
+    return event
+
+
+class TestEventLevel:
+    def test_a_page_with_records_is_routine(self):
+        assert _event_level(_level_event("success", calls_count=78, offset=1000)) == "info"
+
+    def test_an_empty_first_page_is_a_warning(self):
+        """Nothing at all came back for the period."""
+        assert _event_level(_level_event("success", calls_count=0, offset=0)) == "warn"
+
+    def test_an_empty_page_past_the_first_is_how_pagination_ends(self):
+        assert _event_level(_level_event("success", calls_count=0, offset=1000)) == "info"
+
+    def test_a_401_before_the_refresh_is_a_warning(self):
+        """The token expired; the auth cycle fixes that by fetching a new one."""
+        event = _level_event("auth_error", after_token_refresh=False)
+
+        assert _event_level(event) == "warn"
+
+    def test_a_401_after_the_refresh_is_an_error(self):
+        """Access did not come back and the task fails."""
+        event = _level_event("auth_error", after_token_refresh=True)
+
+        assert _event_level(event) == "error"
+
+    def test_a_retryable_status_with_attempts_left_is_a_warning(self):
+        event = _level_event("retryable_error", attempt=2, max_attempts=3)
+
+        assert _event_level(event) == "warn"
+
+    def test_a_retryable_status_on_the_last_attempt_is_an_error(self):
+        event = _level_event("retryable_error", attempt=3, max_attempts=3)
+
+        assert _event_level(event) == "error"
+
+    @pytest.mark.parametrize("offset", [0, 1000])
+    def test_an_unrecognised_body_is_an_error_at_any_offset(self, offset):
+        """Past the first page it is a truncated export, which looks like success."""
+        event = _level_event("empty_shape", offset=offset)
+
+        assert _event_level(event) == "error"
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            "api_error",
+            "http_error",
+            "network_error",
+            "invalid_json",
+            "unexpected_error",
+            _OUTCOME_UNKNOWN,
+        ],
+    )
+    def test_a_failed_request_is_an_error(self, outcome):
+        assert _event_level(_level_event(outcome)) == "error"
+
+    def test_every_outcome_maps_to_one_of_the_three_levels(self):
+        """The short ``warn`` is the spelling Loki's level extraction recognises."""
+        levels = set()
+        for outcome in _ALL_OUTCOMES:
+            for offset in (0, 1000):
+                for calls_count in (None, 0, 78):
+                    for after_refresh in (False, True):
+                        for attempt in (1, 3):
+                            levels.add(
+                                _event_level(
+                                    _level_event(
+                                        outcome,
+                                        offset=offset,
+                                        calls_count=calls_count,
+                                        after_token_refresh=after_refresh,
+                                        attempt=attempt,
+                                    )
+                                )
+                            )
+
+        assert levels == {"info", "warn", "error"}
+        assert "warning" not in levels
 
 
 # ---------------------------------------------------------------------------
