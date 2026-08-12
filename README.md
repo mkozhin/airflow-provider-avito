@@ -128,7 +128,7 @@ When `add_snapshot_ts=True` and `output_format="json"`, a 19th field is added to
 
 ## Request diagnostics in Loki (`loki_conn_id`)
 
-Optional, off by default. With `loki_conn_id` set, the operator emits one compact diagnostic event per HTTP attempt against the Avito `callsByTime` endpoint — retries and the request repeated after a 401 token refresh each count as an attempt — to a [Loki](https://grafana.com/docs/loki/latest/) instance. The events describe how each attempt went (outcome, timing, request parameters, HTTP status, the shape of the raw page), so a past run can be explained afterwards in Grafana. **No call data is sent.**
+Optional, off by default. With `loki_conn_id` set, the operator emits one diagnostic event per HTTP attempt against the Avito `callsByTime` endpoint — retries and the request repeated after a 401 token refresh each count as an attempt — to a [Loki](https://grafana.com/docs/loki/latest/) instance. An event describes how the attempt went (severity, outcome, timing, HTTP status, the shape of the raw page), the request as it went out, and — for every attempt whose answer was not intelligible — the raw response body, so a past run can be explained afterwards in Grafana. **Read [Content policy](#content-policy) before turning this on: on an anomalous answer the response body travels as it came, and the body is treated as arbitrary sensitive data.**
 
 Turning diagnostics on does not change the export: the same files, the same operator return value, the same exceptions with the same types and messages. A Loki outage cannot fail the task — the first push failure logs one WARNING and disables diagnostics for the rest of the run. The one cost is wall-clock: the push is synchronous, with a 2 s connect timeout and a 3 s read timeout, so an unresponsive Loki holds an attempt for about 5 s — once, before diagnostics switch themselves off. The read half bounds the quiet between received bytes rather than the whole exchange, so a Loki answering in a slow dribble can hold an attempt longer than that; only the response status is used, and the body is never downloaded. What diagnostics never absorb is the task being stopped: an `execution_timeout` firing or a SIGTERM arriving while a push is in flight interrupts the task there and then, exactly as it does with diagnostics off. A stop that arrives earlier — during the Avito request itself or the backoff pause — cancels the push instead of being held for it, so the interrupted attempt goes unreported and the task ends as promptly as it would with diagnostics off.
 
@@ -184,23 +184,46 @@ Outside an operator, the same client can be handed to the hook directly: `AvitoH
 
 | Field | Description |
 |---|---|
-| `schema_version` | Event format version, currently `1` |
-| `dag_id`, `task_id`, `dag_run_id`, `try_number`, `map_index` | Correlation with the Airflow task instance (`map_index` is `-1` when not mapped) |
+| `schema_version` | Event format version, currently `2` |
+| `dag_id`, `task_id`, `dag_run_id`, `try_number`, `map_index` | Correlation with the Airflow task instance (`map_index` is `-1` when not mapped). These five are stamped by the Loki client at push time; the other fields come from the request itself |
 | `outcome` | How the attempt ended — see the table below |
+| `level` | Severity of the attempt: `info`, `warn` or `error` — see [Severity](#severity-level) below |
 | `account_id` | The cabinet whose calls are being collected, as stamped onto output records |
 | `offset`, `date_time_from` | Request parameters of the paginated page |
-| `attempt`, `max_attempts` | Retry counters for one page request: `attempt` counts from 1 up to `max_attempts` as 429/5xx responses are retried. The request repeated after a 401 token refresh starts its own count, so a refresh shows up as two events with `attempt = 1`, told apart by `sent_at` |
+| `attempt`, `max_attempts` | Retry counters for one page request: `attempt` counts from 1 up to `max_attempts` as 429/5xx responses are retried. The request repeated after a 401 token refresh starts its own count, and a 401 can arrive on any attempt of either call, so `after_token_refresh` — not the counter — is what tells the two apart |
+| `after_token_refresh` | `true` on the request repeated after a 401 token refresh, `false` on the first try of the page. It answers "which of the two calls is this", not "how did it end": both a refresh that worked and one that did not carry `true` on the second event |
 | `sent_at` | UTC ISO 8601 timestamp taken just before the request is sent |
+| `request_method`, `request_url` | `"POST"` and the `callsByTime` endpoint |
+| `request_headers` | The headers the provider sets — `Authorization` (masked, see below), `X-Source`, `Content-Type` |
+| `request_body` | Copy of the JSON body sent: `dateTimeFrom`, `limit`, `offset` |
 | `duration_ms` | Wall-clock duration of the HTTP attempt |
 | `http_status` | Response status, `null` when the request never got one |
-| `calls_count` | Number of entries in the raw page, `null` when no `calls` list was recognised |
+| `calls_count` | Number of entries in the raw page as the API returned it, before the export narrows them to the period, `null` when no `calls` list was recognised |
 | `calls_shape_ok` | Whether the page held a `calls` list of dicts |
 | `payload_kind` | Which shape the body turned out to have: `dict` (the export reads a page out of it), `calls_non_list` (`calls` holds a non-empty value that is not a list), `result_non_dict` (`result` holds something other than a dict), `non_dict` (the body itself is not a dict) |
 | `error_code`, `error_message` | `code` and truncated `message` from the API's `error` object |
 | `exception_type`, `exception_message` | Type of the exception that ended the attempt; the message is filled only for a JSON parse error reported by the standard decoder, from a fixed vocabulary |
 | `rate_limit_limit`, `rate_limit_remaining` | `X-RateLimit-*` headers, collected on HTTP 429 |
+| `response_body` | Raw response text, bounded and with the live token cut out — see [Raw response body](#raw-response-body) below |
 
 `calls_count`, `calls_shape_ok` and `payload_kind` all stay `null` for any attempt that never produced a parsed HTTP-200 body.
+
+The request bounds only the start of the period: the body carries `dateTimeFrom`, and the end of it is applied by the export itself, which keeps a record only when its date falls in the requested range and stops as soon as a page holds nothing but records past it. So `calls_count` counts what the API answered with, not what reached the file, and a run that collected nothing while `calls_count > 0` is the ordinary shape of "the period is empty, later days are not". How many records the export kept is in the task log, not in the event: an event describes one HTTP attempt, and the export narrows across all of them.
+
+#### The request as it went out
+
+`request_method`, `request_url`, `request_headers` and `request_body` together are a template of the request, not a literal transcript of the wire. Two things separate them:
+
+- **`Authorization` carries a mask**, `"Bearer eyJhbG…c4f2"` — the `Bearer ` prefix kept, the token reduced to its first six and last four characters, joined by `…`. A token shorter than twenty characters — twice what the mask shows — is replaced whole by `***`, so the mask never spells out most of the value. The mask is enough to tell one token from another; replaying the request means substituting a live one.
+- **Only the headers the provider sets are listed.** The ones `requests` adds for the connection — `Accept`, `User-Agent`, `Content-Length`, `Connection` — are not in the event: they do not change what the request means.
+
+`request_headers` and `request_body` are nested objects. In LogQL, `| json` flattens nesting with an underscore, which is how these fields are queried:
+
+```logql
+{service="airflow-provider-avito"} | json | level = "error"
+{service="airflow-provider-avito"} | json | outcome = "empty_shape" and request_body_offset > 0
+{service="airflow-provider-avito"} | json | line_format "{{.request_headers_Authorization}} {{.response_body}}"
+```
 
 ### `outcome` values
 
@@ -223,12 +246,58 @@ Outside an operator, the same client can be handed to the hook directly: `AvitoH
 
 The quiet half — `empty_shape` with `payload_kind = "dict"` and `calls_count = null` — and `success` with `calls_count = 0` are the pair worth watching: both end with a green task and no file, and only the event tells them apart.
 
+`offset` says which of two failures an `empty_shape` is. At `offset = 0` the whole period exported as zero calls. At `offset > 0` pagination broke in the middle: the export reads the unrecognised body as an empty page, stops there and writes the records it had already collected, so the file exists, the task is green, and the data is incomplete. That run should be re-exported — and it is the case worth alerting on, because unlike a zero result it looks like a successful run.
+
+### Severity (`level`)
+
+| `level` | When | Meaning |
+|---|---|---|
+| `info` | `success` with `calls_count > 0`; `success` with `calls_count = 0` at `offset > 0` | The answer is intelligible: either there are records, or this is pagination ending |
+| `warn` | `success` with `calls_count = 0` at `offset = 0`; `auth_error` **before** the token refresh; `retryable_error` with an attempt still left | Nothing came back for the period; or a situation that fixes itself — an expired token, a retry |
+| `error` | `auth_error` **after** the token refresh; `empty_shape` (both halves); `api_error`; `http_error`; `network_error`; `invalid_json`; `unexpected_error`; `retryable_error` on the last attempt | The answer is unintelligible, access did not come back, or the request never completed |
+
+`level` answers "is the answer intelligible, and is there still hope", not "did the task fail". Hence `empty_shape` is an `error` at **any** `offset`, including the quiet half where the task ends green: a body with no `calls` list in it is exactly "something unintelligible arrived".
+
+`offset` splits `info` from `warn` only for a **valid** empty page (`success` with `calls_count = 0`): on the first page that means the period holds no calls at all, further on it is how pagination ends. `after_token_refresh` splits the two 401s: the first is a token expiring, the second means access did not come back.
+
+`warn` at `offset = 0` is therefore narrower than "the export came out empty": it fires when the API itself had nothing to give, while an answer holding only records past the end of the period is `info`. An alert on an empty export belongs on the number of records a run collected.
+
+**This table is also the body export policy.** The same `level` decides both the severity shown in Grafana and whether the raw body leaves the process (see below). Moving a row here changes what content is shipped, not just how alerts are coloured.
+
+### Raw response body
+
+`response_body` holds the response text, bounded to 32768 characters (`_BODY_LIMIT`, fixed in the provider — there is no connection or operator setting for it). A longer body is cut to that budget and ends with `…[truncated]`. The text is read with the charset the server named in `Content-Type` and as UTF-8 when it named none. The live bearer token is replaced with `<token>` wherever the answer echoes it back; an answer that spells the token out in an encoding it never named — UTF-16 read as UTF-8 — is dropped whole instead, so `response_body` is `null` there.
+
+| Situation | `response_body` |
+|---|---|
+| `level = "info"` | `null` — diagnostics deliberately do not read the body |
+| Any other level, with a response whose bytes could be read | The response text, bounded to `_BODY_LIMIT`, token cut out |
+| `network_error` — there is no response | `null` |
+| A response exists but its bytes could not be read, or spell the token out in an encoding the answer never named | `null` |
+| Diagnostics off (`loki_conn_id` unset) or the task being stopped | `null` — the body is not read and nothing is pushed |
+
+The key is always present; `null` in it is not a promise that the level was `info`. Not reading a body saves the decode and the copy the event would carry, not the transfer: `requests` has the whole answer in memory by the time the attempt is classified, and on a non-200 status its first 200 characters go into the exception message either way.
+
+In a healthy run every event is `info`, so no body travels at all. Volume grows on empty and failing runs — and on retries: `retryable_error` with an attempt left is a `warn`, so **every** unsuccessful 429/5xx try ships its body, up to three per page in a 5xx storm.
+
+One event is one Loki line, and Loki refuses a line longer than `limits_config.max_line_size` — 256 KB by default. With every bounded field at its budget and a body of control characters, the widest they get once JSON has escaped them, a line measures about 200 KB, so the default leaves room. An installation that lowered that limit — Grafana Cloud, a tuned self-hosted Loki — answers such a push with a non-204, and that first refusal disables diagnostics for the rest of the run, exactly as any other push failure does. Check `limits_config.max_line_size` on your instance before turning this on.
+
 ### Content policy
 
-The event is assembled from the fixed allowlist above. The raw response body, response headers other than the two `X-RateLimit-*`, call records, and the `error` object as a whole never leave the process.
+The raw response body leaves the process whenever the answer was not intelligible — that is, at every `level` other than `info` (see the tables above). **Treat it as arbitrary sensitive data.**
 
-- From `error` only `code` (an `int`) and `message` (a value whose type is exactly `str`, truncated to 300 characters) are taken. A value of an unexpected type is described by its type — `<non-dict error: list>`, `<non-str message: dict>` — rather than serialised, so nested keys such as `details` or `trace` cannot ride along.
-- `exception_message` is filled only for `invalid_json`, and only when the standard JSON decoder reported the failure. It is rebuilt from the exception's own attributes rather than from its rendered text, and the wording is chosen from a fixed vocabulary of the decoder's own literals — `Expecting value`, `Expecting ',' delimiter`, `Expecting ':' delimiter`, `Expecting property name enclosed in double quotes`, `Extra data`, `Unterminated string starting at`, `Invalid control character at`, `Invalid \escape`, `Invalid \uXXXX escape` — followed by the position counted in the document: `Expecting value: line 1 column 1 (char 0)`. Anything the decoder words differently is reported as `<other decoder message>` with the same position, because some decoder messages are formatted around a character taken from the document (the pure-Python scanner writes `Invalid \escape: 'q'`), and a single character of the body is still the body. A parse failure of any other origin — a third-party decoder, a response object of unknown provenance — may quote what it was parsing and records `exception_type` alone, as does every other outcome: those exception texts embed the response body or, for network failures, the environment's proxy URL — credentials included.
+- **A body without recognised records is not a body without PII.** A response can carry phone numbers, `recordUrl` links and secrets inside an `error.details` object while holding no `calls` list at all — and that body ships whole.
+- **Known edge:** an anomalous outcome alongside recognised records — `{"calls": [ …78 records… ], "error": {…}}`, or a `calls` list with mixed elements — ships a body containing buyer phones, virtual numbers and recording URLs.
+- **The token guarantee covers the two channels the provider controls.** The bearer token is masked in `request_headers` and cut out of `response_body`. Fields derived from the server's own answer — `error_message` and `rate_limit_*` — are size-limited but not redacted: if the API writes the token into `error.message`, it lands in the event. That is a deliberate boundary, not an oversight — such a message answers a request made with that same token, which by then has usually been rejected.
+- **The structured fields are a structure, not a boundary.** `error_code`/`error_message` and `exception_message` are narrow, queryable summaries, and the rules below describe exactly what goes into them; they describe the failure, they do not bound what the event discloses, because the body travels alongside.
+- **There is no setting that keeps diagnostics on and bodies out.** The level table decides what travels; the only way to stop bodies from leaving is to leave `loki_conn_id` unset, which turns the whole feature off.
+- Response headers other than the two `X-RateLimit-*` are not copied, and the text of a network exception — proxy URL with credentials included — never reaches the event.
+- Retention and access follow Loki: bodies live as long as the instance keeps them, and everyone holding the shared Loki credentials can read them.
+
+How the structured fields are built:
+
+- From `error` only `code` (an `int`) and `message` (a value whose type is exactly `str`, truncated to 300 characters) are taken. A value of an unexpected type is described by its type — `<non-dict error: list>`, `<non-str message: dict>` — rather than serialised, so nested keys such as `details` or `trace` are not summarised into the event.
+- `exception_message` is filled only for `invalid_json`, and only when the standard JSON decoder reported the failure. It is rebuilt from the exception's own attributes rather than from its rendered text, and the wording is chosen from a fixed vocabulary of the decoder's own literals — `Expecting value`, `Expecting ',' delimiter`, `Expecting ':' delimiter`, `Expecting property name enclosed in double quotes`, `Extra data`, `Unterminated string starting at`, `Invalid control character at`, `Invalid \escape`, `Invalid \uXXXX escape` — followed by the position counted in the document: `Expecting value: line 1 column 1 (char 0)`. Anything the decoder words differently is reported as `<other decoder message>` with the same position, which keeps the field a fixed vocabulary: some decoder messages are formatted around a character taken from the document (the pure-Python scanner writes `Invalid \escape: 'q'`), and the field stays a description of the failure rather than a quotation of the answer — the answer itself travels in `response_body`, where it is bounded and the token is cut out. A parse failure of any other origin — a third-party decoder, a response object of unknown provenance — records `exception_type` alone, as does every other outcome: those exception texts render whatever was in flight, and for a network failure that is the environment's proxy URL, credentials included.
 - Of the response headers, only the two `X-RateLimit-*` are copied, and only when their type is exactly `str`, truncated to 32 characters. A value of any other type is described by its type (`<non-str header: int>`), so no unknown object is ever rendered into the event.
 - Truncation bounds length, not content. `error_message` is free text written by the API, so it is size-limited but not redacted — that is the honest edge of the guarantee.
 

@@ -47,9 +47,27 @@ Private method that owns the full **auth-lifecycle** for one callsByTime page:
   hook instance regardless of page count.
 - Caches the OAuth token via `_get_token`.
 - On HTTP 401 (`_AvitoAuthError`): resets `self._token`, fetches a fresh token,
-  retries exactly once. Second 401 → `AirflowException`.
+  retries exactly once with `after_refresh=True`. Second 401 → `AirflowException`.
+
+`after_refresh` is the one thing the auth cycle tells the diagnostic event: each
+call keeps its own retry count and a 401 can land on any attempt of either, so
+the flag is what keeps them apart in Loki and what makes the second 401 an
+`error` while the first stays a `warn`. It describes
+which of the two calls this is, not how it ended — a refresh that worked and one
+that did not both carry `true` in the second event.
 
 `get_calls` delegates all auth concerns here; its loop is pure pagination.
+
+Only the start of the period reaches the API: the request body carries
+`dateTimeFrom`, and `date_to` is `get_calls`'s own — it keeps a record when the
+record's date falls in the range and breaks out early once a page holds nothing
+but records past the end. So the event's `calls_count` is the size of the page
+the API returned, upstream of that narrowing, and a run that collects nothing
+while `calls_count > 0` is the period being empty while later days are not. The
+count of records the export kept exists only in the task log: an event describes
+one HTTP attempt, and the narrowing spans all of them. This is also why `warn`
+at `offset = 0` means the API answered with an empty page rather than "the
+export came out empty".
 
 ### `CALL_FIELDS: tuple[str, ...]`
 Module-level constant in `hooks/avito.py`. Canonical ordered tuple of the 18
@@ -69,7 +87,14 @@ kind — unusable connection, misconfigured credentials, network error, unexpect
 status — logs a single WARNING and disables the client for its lifetime
 (circuit breaker), so an unreachable Loki costs one timeout per task rather than
 one per HTTP attempt. Injected into `AvitoHook` as `loki=`; `None` means the
-diagnostics are off and nothing is constructed or sent.
+diagnostics are off: the event is still assembled and classified along the
+request path, but nothing leaves the process. The two fields that cost something
+to fill — `level` and `response_body` — are filled inside the guard that
+precedes the push, so with `loki=None`, and equally once `enabled` has gone
+false, the raw answer is never decoded for an event that has nowhere to go.
+What that saves is the decode and the bounded copy, not the transfer: `requests`
+holds the whole answer in memory before `_make_request` sees it, and the 4xx
+branch reads `resp.text[:200]` for the exception message either way.
 
 Interruptions of the task itself are outside that guard and travel on:
 `KeyboardInterrupt`, `SystemExit`, `AirflowTaskTimeout` and
@@ -86,16 +111,44 @@ state (`_token`, `_credentials`). One operator run constructs one client and
 pushes through it sequentially: every page of the pagination and both sides of a
 401 refresh share that instance.
 
-The event is an allowlist of scalar fields assembled in `_make_request`
-(`hooks/avito.py`), bounded by `_truncate` / `_bounded_header` and classified by
-`_summarize_calls` / `_summarize_error`. Raw response bodies, call records, the
-API `error` object as a whole, and exception texts built from either of them
-stay inside the hook — `_record_exception` deliberately records only the
+The event is a fixed key set assembled in `_make_request` (`hooks/avito.py`),
+its schema version currently `2`. Most of it is scalars, bounded by `_truncate` /
+`_bounded_header` and classified by `_summarize_calls` / `_summarize_error`; two
+keys hold nested objects — `request_headers` and `request_body`, the request as
+it went out — which `| json` in LogQL flattens with an underscore
+(`request_body_offset`, `request_headers_Authorization`).
+
+`_event_level` decides the event's `level` and, by the same table, its content
+policy: an intelligible answer (records on the page, or the empty page that ends
+pagination) stays `info` and its body is never read, while every other level
+sends `response_body` — the answer as it came, bounded to `_BODY_LIMIT` by
+`_bounded_body`. Moving a row between levels changes what leaves the process, not
+only how Grafana colours it. Treat a body that travels as arbitrary sensitive
+data: the `error.details` shape carries phone numbers and recording URLs, and an
+anomalous answer that still holds recognised records sends those records too.
+
+The bearer token is the one secret the event keeps out, and in the two channels
+the provider owns: `_mask_token` reduces it to `Bearer <head>…<tail>` in
+`request_headers`, and `_bounded_body` replaces it with `<token>` wherever the
+answer echoed it — dropping the body whole when the answer spells the token out
+in an encoding it never named, where that search cannot reach it. Fields derived
+from the server's own words — `error_message`
+and `rate_limit_*` — are bounded but not redacted: a token the API writes into
+`error.message` reaches the event. That is a deliberate boundary — such a message
+answers a request made with that same token, which by then has usually been
+rejected.
+
+Exception texts stay inside the hook: they are written for the task log and
+render the API `error` object whole, a slice of the body, or the environment's
+proxy URL with its credentials, so `_record_exception` records only the
 exception's type. The one free-text field a parse failure fills,
 `exception_message`, is worded from `_DECODER_MESSAGES` — an allowlist of the
 standard decoder's own literals — plus a position; a message the decoder worded
 any other way becomes `<other decoder message>`, since the pure-Python scanner
 formats some of its messages around a character taken from the document.
+`_summarize_error` and `_decoder_position` are structured, queryable fields;
+what they provide is structure, not confidentiality — the body travels beside
+them.
 
 ## Error policies
 | Call-site | Policy |
@@ -105,4 +158,5 @@ formats some of its messages around a character taken from the document.
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |
 | `_request_calls_page` | raises `AirflowException` on second consecutive 401; other HTTP errors propagate from `_make_request` |
 | `_resolve_account_id` | a connection-read error propagates and aborts the export (never a silent `None`) |
+| Diagnostics helpers in the `finally` guard | `_emit_event` — `_event_level`, `_bounded_body` and the push itself — runs inside one `try`, so a raise from any of them drops the event with one DEBUG line naming the type — no WARNING, and the circuit breaker stays closed, unlike a push failure. The exception in flight is untouched |
 | `LokiClient.push` | catch-all → one WARNING, then permanently disabled. Diagnostics observe control flow, never steer it: every exception leaving `_make_request` keeps its type, message and `__cause__`, and a push failure changes neither. The one observable cost is wall-clock — the push is synchronous with a 2 s connect and 3 s read timeout, so an unresponsive Loki holds a single attempt for ~5 s before the circuit breaker fires; the read half bounds the quiet between bytes rather than the whole exchange, so a dribbling answer can hold it longer |
