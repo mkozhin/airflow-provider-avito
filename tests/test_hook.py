@@ -1612,6 +1612,13 @@ class TestRecordException:
 
 _DT_FROM = "2026-06-09T00:00:00+03:00"
 
+#: A token shaped like the real one, long enough for both ends of the mask.
+_JWT_TOKEN = "eyJhbGciOiJIUzI1NiJ9.payload.c4f2"
+
+#: The exact form the event carries for :data:`_JWT_TOKEN`; it goes into the
+#: README, so it is asserted literally rather than rebuilt from the constants.
+_MASKED_JWT = "Bearer eyJhbG…c4f2"
+
 #: Every key a pushed event carries in schema version 2.
 _EVENT_SCHEMA_KEYS = {
     "schema_version",
@@ -1725,6 +1732,39 @@ class TestMakeRequestEventOutcomes:
         assert event["request_method"] == "POST"
         assert event["request_url"] == post.call_args.args[0]
         assert event["request_url"] == "https://api.avito.ru/cpa/v2/callsByTime"
+
+    def test_the_request_headers_are_recorded_as_sent_with_the_token_masked(self):
+        """The event holds the headers that went out, so the request is replayable."""
+        hook = _make_hook_with_loki()
+        with patch("requests.post", return_value=_mock_response(200, {"calls": []})) as post:
+            hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+        sent = post.call_args.kwargs["headers"]
+        recorded = _only_event(hook)["request_headers"]
+        assert set(recorded) == set(sent)
+        assert {k: v for k, v in recorded.items() if k != "Authorization"} == {
+            k: v for k, v in sent.items() if k != "Authorization"
+        }
+        assert sent["Authorization"] == f"Bearer {_JWT_TOKEN}"
+        assert recorded["Authorization"] == _MASKED_JWT
+
+    def test_the_content_type_is_sent_by_the_provider_and_recorded(self):
+        """The provider spells the header out, so the event's copy is the whole request."""
+        hook = _make_hook_with_loki()
+        with patch("requests.post", return_value=_mock_response(200, {"calls": []})) as post:
+            hook._make_request("tok", 0, _DT_FROM)
+        assert post.call_args.kwargs["headers"]["Content-Type"] == "application/json"
+        assert _only_event(hook)["request_headers"]["Content-Type"] == "application/json"
+
+    def test_the_request_body_is_recorded_as_sent(self):
+        hook = _make_hook_with_loki()
+        with patch("requests.post", return_value=_mock_response(200, {"calls": []})) as post:
+            hook._make_request("tok", 500, _DT_FROM)
+        sent = post.call_args.kwargs["json"]
+        recorded = _only_event(hook)["request_body"]
+        assert recorded == sent
+        assert recorded == {"dateTimeFrom": _DT_FROM, "limit": 1000, "offset": 500}
+        # A copy: the sent body is one object shared by every attempt of the page.
+        assert recorded is not sent
 
     @pytest.mark.parametrize(
         "body", [{"calls": []}, {"result": {"calls": []}}], ids=["flat", "wrapped"]
@@ -2042,6 +2082,33 @@ class TestMakeRequestEventPrivacy:
         for marker in self._MARKERS:
             assert marker not in rendered
 
+    @pytest.mark.parametrize(
+        "post_kwargs, expected",
+        [
+            ({"return_value": _mock_response(200, {"calls": [_sample_call()]})}, None),
+            (
+                {"return_value": _mock_response(200, {"error": {"code": 1, "message": "m"}})},
+                AirflowException,
+            ),
+            ({"return_value": _mock_response(400, {"x": 1})}, AirflowException),
+            ({"return_value": _mock_response(401)}, _AvitoAuthError),
+            ({"side_effect": requests.ConnectTimeout("timed out")}, AirflowException),
+        ],
+        ids=["success", "api_error", "http_error", "auth_error", "network_error"],
+    )
+    def test_the_authorization_header_carries_a_mask_whatever_the_outcome(
+        self, post_kwargs, expected
+    ):
+        """`request_headers` is one of the two channels the token guarantee covers."""
+        hook = _make_hook_with_loki()
+        with patch("requests.post", **post_kwargs):
+            with pytest.raises(expected) if expected else nullcontext():
+                hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+        header = _only_event(hook)["request_headers"]["Authorization"]
+        assert _JWT_TOKEN not in header
+        assert "payload" not in header
+        assert header == _MASKED_JWT
+
     def test_proxy_credentials_from_a_network_error_never_reach_the_event(self):
         hook = _make_hook_with_loki()
         exc = requests.exceptions.ProxyError(
@@ -2162,6 +2229,25 @@ class TestMakeRequestRetryEvents:
         assert events[-1]["attempt"] == events[-1]["max_attempts"]
         assert all(e["outcome"] == "retryable_error" for e in events)
         assert events[-1]["exception_type"] == "AirflowException"
+
+    def test_every_attempt_sends_the_live_token_and_records_a_mask(self):
+        """One `headers` dict serves every attempt of a page, so the event masks a copy."""
+        hook = _make_hook_with_loki()
+        fail = _mock_response(503)
+        ok = _mock_response(200, {"calls": []})
+
+        with patch("requests.post", side_effect=[fail, fail, ok]) as post:
+            with patch("time.sleep"):
+                hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        sent = [call.kwargs["headers"]["Authorization"] for call in post.call_args_list]
+        assert sent == [f"Bearer {_JWT_TOKEN}"] * 3
+        events = _events(hook)
+        assert [e["request_headers"]["Authorization"] for e in events] == [_MASKED_JWT] * 3
+        # Each event owns its copies, so none of them shares mutable state.
+        assert len({id(e["request_headers"]) for e in events}) == 3
+        assert len({id(e["request_body"]) for e in events}) == 3
+        assert all(e["request_body"] == post.call_args.kwargs["json"] for e in events)
 
 
 class TestRequestCallsPageEvents:

@@ -552,14 +552,14 @@ _TOKEN_TAIL = 4
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] добавить `Content-Type: application/json` в **фактически отправляемый** `headers` в `_make_request`
-- [ ] заполнять `request_headers` маскированной **копией** `headers` (префикс `Bearer ` сохраняется, маскируется токен) и `request_body` копией тела (`dict(body)`)
-- [ ] написать тесты: `request_headers` совпадает с реально отправленным `requests.post.call_args.kwargs["headers"]` во всём, кроме `Authorization`; отдельный ассерт на точный вид маски `"Bearer <head>…<tail>"`
-- [ ] написать тесты: `request_body` совпадает с отправленным телом; `request_method`, `request_url` корректны
-- [ ] написать **privacy-тест по каналу**: `request_headers["Authorization"]` не содержит полного токена ни при одном исходе
-- [ ] написать тест на **немутирование общего `headers`**: словарь создаётся один раз до цикла (`avito.py:556`) и переиспользуется всеми попытками, поэтому маскировать нужно копию. Сценарий 503→503→200: у **каждого** вызова в `requests.post.call_args_list` заголовок `Authorization` содержит полный токен, а `request_headers` каждого события — маску
-- [ ] обновить docstring `_summarize_error` («so no unvetted content reaches the diagnostic event») — сформулировать под текущую политику, позитивно
-- [ ] запустить тесты — должны проходить перед задачей 7
+- [x] добавить `Content-Type: application/json` в **фактически отправляемый** `headers` в `_make_request`
+- [x] заполнять `request_headers` маскированной **копией** `headers` (префикс `Bearer ` сохраняется, маскируется токен) и `request_body` копией тела (`dict(body)`)
+- [x] написать тесты: `request_headers` совпадает с реально отправленным `requests.post.call_args.kwargs["headers"]` во всём, кроме `Authorization`; отдельный ассерт на точный вид маски `"Bearer <head>…<tail>"`
+- [x] написать тесты: `request_body` совпадает с отправленным телом; `request_method`, `request_url` корректны
+- [x] написать **privacy-тест по каналу**: `request_headers["Authorization"]` не содержит полного токена ни при одном исходе
+- [x] написать тест на **немутирование общего `headers`**: словарь создаётся один раз до цикла (`avito.py:556`) и переиспользуется всеми попытками, поэтому маскировать нужно копию. Сценарий 503→503→200: у **каждого** вызова в `requests.post.call_args_list` заголовок `Authorization` содержит полный токен, а `request_headers` каждого события — маску
+- [x] обновить docstring `_summarize_error` («so no unvetted content reaches the diagnostic event») — сформулировать под текущую политику, позитивно
+- [x] запустить тесты — должны проходить перед задачей 7
 
 ### Task 7a: Размещение мутаций в `finally` и control flow
 

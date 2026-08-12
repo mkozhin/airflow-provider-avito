@@ -246,7 +246,8 @@ def _summarize_error(error: object) -> tuple[int | None, str | None]:
 
     Values of an unexpected type are described by their type rather than
     serialized, at both levels — a non-dict ``error`` and a non-str ``message``
-    — so no unvetted content reaches the diagnostic event.  A message is copied
+    — so the pair stays a short, queryable summary of the failure whatever the
+    server put in ``error``, and a dashboard can group by it.  A message is copied
     only at exactly ``str``: a subclass could redefine the length and slicing
     :func:`_truncate` relies on.  Defensive against odd values: must not itself
     raise and mask the real ``AirflowException``.
@@ -664,9 +665,13 @@ class AvitoHook(BaseHook):
         keeps the request path free of a connection read that can raise.
         """
         url = "https://api.avito.ru/cpa/v2/callsByTime"
+        # `Content-Type` is spelled out here so that this dict is the whole of
+        # what the provider sends, and the event's copy of it is the whole
+        # request as well.
         headers = {
             "Authorization": f"Bearer {token}",
             "X-Source": "airflow-provider-avito",
+            "Content-Type": "application/json",
         }
         body = {
             "dateTimeFrom": datetime_from,
@@ -685,6 +690,16 @@ class AvitoHook(BaseHook):
                 account_id=self._resolved_account_id,
                 url=url,
             )
+            # The request as it goes out, the bearer token reduced to a mask:
+            # reading the event tells which token made the call and lets the
+            # request be replayed once a live token is substituted in.  Both
+            # are copies — `headers` and `body` are built once and shared by
+            # every attempt of this page, and an event holds only its own.
+            event["request_headers"] = {
+                **headers,
+                "Authorization": f"Bearer {_mask_token(token)}",
+            }
+            event["request_body"] = dict(body)
             started = time.monotonic()
             retry_delay: float | None = None  # set only for a non-final retryable response
             try:
