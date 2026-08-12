@@ -22,26 +22,48 @@ _RETRY_STATUSES = (429, 500, 502, 503, 504)
 _BACKOFF_DELAYS = [1, 2, 4]
 _PAGE_LIMIT = 1000
 
+#: The one endpoint this provider instruments: every diagnostic event describes
+#: a request to it, which is why both the request and the event name it here.
+_CALLS_URL = "https://api.avito.ru/cpa/v2/callsByTime"
+
 #: Character budget for a free-text diagnostic string (error messages).
 _TEXT_LIMIT = 300
 
 #: Character budget for a response header value copied into an event.
 _HEADER_LIMIT = 32
 
-#: Character budget for a raw response body copied into an event.
+#: Character budget for a raw response body copied into an event.  Counted in
+#: characters while Loki's line limit counts bytes: a body of control
+#: characters, the widest they get after JSON escaping, makes a line of about
+#: 200 KB against Loki's 256 KB default (``limits_config.max_line_size``).
 _BODY_LIMIT = 32768
+
+#: Encoding a response body is decoded with unless the server named one itself.
+_ASSUMED_ENCODING = "utf-8"
+
+#: Reads the ``charset`` parameter out of a ``Content-Type`` header, which is
+#: the only place the server states an encoding of its own.
+_CHARSET_RE = re.compile(r'charset\s*=\s*"?([\w.:+-]+)"?', re.IGNORECASE)
 
 #: Marks a body cut to :data:`_BODY_LIMIT`; counted against the same budget.
 #: Spelled out rather than the bare ellipsis :func:`_truncate` uses: on a 32 KB
 #: body a single character would not read as a deliberate cut.
 _TRUNCATED_SUFFIX = "…[truncated]"
 
-#: Stands in for the live token where a response echoes it back.
+#: Stands in for the live token where a response echoes it back.  The event
+#: treats the token in two ways, one per channel: the answer redacts it —
+#: :func:`_bounded_body` puts this marker where the value stood — while the
+#: request masks it, :func:`_mask_token` keeping its ends so two tokens read
+#: apart.
 _TOKEN_REDACTED = "<token>"
 
 #: Characters of a bearer token kept at each end of its masked form.
 _TOKEN_HEAD = 6
 _TOKEN_TAIL = 4
+
+#: Shortest token described by its ends rather than replaced whole: twice what
+#: the mask shows, so at least half of any masked value stays hidden.
+_TOKEN_MIN_LENGTH = 2 * (_TOKEN_HEAD + _TOKEN_TAIL)
 
 #: Outcome a diagnostic event carries until the attempt determines its own.
 #: It never reaches Loki: the safety net in ``_make_request`` replaces it.
@@ -168,25 +190,29 @@ def _mask_token(token: object) -> str:
 
     Only a value of exactly ``str`` is described at all: a subclass owns the
     length and slicing used below, and anything else would have to be rendered
-    through code of its own.  A token no longer than the two ends together is
-    replaced whole, so a short one never appears in full.  Runs while a
-    diagnostic event is assembled, so it never raises.
+    through code of its own.  A token shorter than :data:`_TOKEN_MIN_LENGTH` is
+    replaced whole, so what the mask shows is never most of the value.  Runs
+    while a diagnostic event is assembled, so it never raises.
     """
-    if type(token) is not str or len(token) <= _TOKEN_HEAD + _TOKEN_TAIL:
+    if type(token) is not str or len(token) < _TOKEN_MIN_LENGTH:
         return "***"
     return f"{token[:_TOKEN_HEAD]}…{token[-_TOKEN_TAIL:]}"
 
 
-def _truncate(value: str, limit: int = _TEXT_LIMIT) -> str:
+def _truncate(value: str, limit: int = _TEXT_LIMIT, *, suffix: str = "…") -> str:
     """Bound a free-text diagnostic string to at most *limit* characters.
 
-    The ellipsis counts toward the limit, so the result never exceeds it.
+    The *suffix* marking the cut counts toward the limit, so the result never
+    exceeds it; a limit too small to hold both a character of the value and the
+    suffix yields as much of the suffix as fits.
     """
     if limit <= 0:
         return ""
     if len(value) <= limit:
         return value
-    return value[: limit - 1] + "…"
+    if limit <= len(suffix):
+        return suffix[:limit]
+    return value[: limit - len(suffix)] + suffix
 
 
 def _reads_as_empty_page(calls: object) -> bool:
@@ -285,43 +311,128 @@ def _bounded_header(value: object) -> str | None:
     return _truncate(value, limit=_HEADER_LIMIT)
 
 
-def _bounded_body(resp: requests.Response | None, token: object) -> str | None:
+def _drop_cut_token(text: str, token: str) -> str:
+    """Replace a trailing beginning of *token* in *text* with :data:`_TOKEN_REDACTED`.
+
+    A slice taken at a fixed size can land inside an echoed token, and the piece
+    left behind is no longer the exact value that the search for whole
+    occurrences cuts out.  The guarantee is about the value, so the longest
+    ending of *text* that starts *token* goes as well.  What that costs is a few
+    characters of a body already cut short, and they leave the same marker
+    behind as the occurrences before them.
+    """
+    for size in range(min(len(token) - 1, len(text)), 0, -1):
+        if text.endswith(token[:size]):
+            return text[: len(text) - size] + _TOKEN_REDACTED
+    return text
+
+
+def _declared_charset(resp: object) -> str | None:
+    """Return the charset the server named in ``Content-Type``, or ``None``.
+
+    ``Response.encoding`` cannot answer this question: ``requests`` fills
+    ``ISO-8859-1`` in for any ``text/*`` answer that names no charset, so that
+    value stands both for a guess of its own and for a statement by the server,
+    and a Russian-language error page from a proxy would arrive as mojibake if
+    the guess were believed.  The header carries only what the server wrote.
+
+    Only a header of exactly type ``str`` is read; a response object of unknown
+    provenance is treated as one that named nothing.
+    """
+    headers = getattr(resp, "headers", None)
+    value = headers.get("Content-Type") if hasattr(headers, "get") else None
+    if type(value) is not str:
+        return None
+    match = _CHARSET_RE.search(value)
+    return match.group(1) if match else None
+
+
+def _strip_token(text: str, token: object, *, cut: bool) -> str | None:
+    """Return *text* with every trace of the live token replaced, or ``None``.
+
+    Whole occurrences go first; *cut* says the text came from a slice taken at
+    the byte budget, where the last occurrence can be a beginning of the token
+    rather than all of it.  ``None`` means the text must not travel at all: an
+    answer that spells the token out in an encoding it never named — UTF-16 read
+    as UTF-8 leaves every character of it standing between NULs — puts the value
+    out of reach of both searches, and the value outranks the diagnostic.
+
+    A token that is not a non-empty ``str`` names no value to look for, so the
+    text passes through untouched.
+    """
+    if not isinstance(token, str) or not token:
+        return text
+    text = text.replace(token, _TOKEN_REDACTED)
+    if cut:
+        text = _drop_cut_token(text, token)
+    if token in text.replace("\x00", ""):
+        return None
+    return text
+
+
+def _bounded_body(resp: object, token: object) -> str | None:
     """Return the response text bounded to :data:`_BODY_LIMIT`, or ``None``.
 
-    Reads a bounded slice of the raw bytes rather than ``Response.text``, and
-    decodes it with the encoding the response declares.  The API answers
-    ``Content-Type: application/json`` without a charset, so ``Response.text``
-    would run the whole body through charset detection — a full pass over
-    however many megabytes a proxy decided to return, inside ``finally``, with
-    an exception in flight.  Slicing first keeps the cost proportional to the
-    limit instead of to the answer.
+    Decodes a bounded slice of the raw bytes rather than reading
+    ``Response.text``.  The answer is whole in memory by the time the request
+    returns, so what the slice bounds is the work spent on it — the decode and
+    the copy the event carries away — and a proxy that answered with megabytes
+    costs the same here as one that answered with kilobytes.  That matters
+    because this runs inside ``finally``, with an exception in flight.
+
+    A body that goes on past that slice ends with :data:`_TRUNCATED_SUFFIX`, and
+    the bytes left behind are what puts it there: an answer cut short says so
+    whatever its encoding decoded to and however much of it redaction removed.
+
+    The charset the server named in ``Content-Type`` decides how the bytes are
+    read, and :data:`_ASSUMED_ENCODING` stands in when it named none or named a
+    codec Python does not know — a body no one can read is worth less here than
+    one read on a good assumption.
 
     Runs inside the instrumented request, so it never raises on the failures it
-    exists for: a missing response and bytes that cannot be read or decoded are
-    reported as the absence of a value, never as an exception that would change
-    what the caller sees.
+    exists for: a missing response, bytes that cannot be read or decoded, and a
+    token that answers with code of its own are reported as the absence of a
+    value, never as an exception that would change what the caller sees.
 
-    The live token is cut out of the text: a server or a proxy can echo the
-    ``Authorization`` header back in an error body, and the token is the one
-    secret this event never carries.
+    The live token is cut out of the text by :func:`_strip_token`: a server or a
+    proxy can echo the ``Authorization`` header back in an error body, and the
+    token is the one secret this event never carries.  An answer that keeps the
+    token out of that helper's reach is dropped whole.
     """
     if resp is None:
         return None
+    budget = _BODY_LIMIT * 4
     try:
         # Four bytes is the widest a UTF-8 character gets, so the slice always
         # holds at least `_BODY_LIMIT` characters; the truncation below trims
         # the rest.
-        raw = resp.content[: _BODY_LIMIT * 4]
-        text = raw.decode(resp.encoding or "utf-8", errors="replace")
+        raw = resp.content[:budget]
+        charset = _declared_charset(resp) or _ASSUMED_ENCODING
+        try:
+            text = raw.decode(charset, errors="replace")
+        except LookupError:
+            text = raw.decode(_ASSUMED_ENCODING, errors="replace")
+        if type(text) is not str:
+            # A response object of unknown provenance: whatever its bytes
+            # decoded to would answer the search for the token with code of its
+            # own.
+            return None
+        # One byte past the budget is what tells an answer that ends there from
+        # one that goes on.  Four bytes per character — UTF-32, or UTF-8 spent
+        # entirely on emoji — decode the slice to exactly `_BODY_LIMIT`
+        # characters, and the length of the text alone would call such a body
+        # whole.
+        dropped = bool(resp.content[budget : budget + 1])
+        text = _strip_token(text, token, cut=dropped)
     except Exception:
         return None
-    if type(text) is not str:
+    if text is None:
         return None
-    if type(token) is str and token:
-        text = text.replace(token, _TOKEN_REDACTED)
-    if len(text) <= _BODY_LIMIT:
-        return text
-    return text[: _BODY_LIMIT - len(_TRUNCATED_SUFFIX)] + _TRUNCATED_SUFFIX
+    if dropped:
+        # The bytes left behind are what the mark reports, so it stays even
+        # where redaction shrank the text back under the budget.
+        text += _TRUNCATED_SUFFIX
+    return _truncate(text, _BODY_LIMIT, suffix=_TRUNCATED_SUFFIX)
 
 
 def _decoder_position(exc: BaseException) -> str | None:
@@ -390,7 +501,6 @@ def _new_event(
     max_attempts: int,
     after_refresh: bool,
     account_id: str | None,
-    url: str,
 ) -> dict:
     """Return a diagnostic event with every field of the schema present.
 
@@ -409,8 +519,11 @@ def _new_event(
         "after_token_refresh": after_refresh,
         "account_id": account_id,
         "sent_at": datetime.now(timezone.utc).isoformat(),
+        # The verb is spelled out here because the request goes out through
+        # `requests.post`, which names it in the call itself; the URL is the one
+        # part of the line the event and the request read from the same place.
         "request_method": "POST",
-        "request_url": url,
+        "request_url": _CALLS_URL,
         "request_headers": None,
         "request_body": None,
         "http_status": None,
@@ -476,6 +589,27 @@ def _record_exception(event: dict, exc: BaseException) -> None:
     """
     if event["exception_type"] is None:
         event["exception_type"] = type(exc).__name__
+
+
+def _emit_event(loki: LokiClient, event: dict, resp: object, token: str) -> None:
+    """Finish *event* with the two fields the push needs and hand it to *loki*.
+
+    The level table is the content policy as well as the severity: an
+    intelligible answer stays in the process, everything else travels with its
+    body.  Moving a row between levels changes what leaves the process.
+
+    A sink whose circuit breaker has tripped drops the event on arrival, so
+    nothing is spent filling one nobody will read; a sink that offers ``push``
+    alone counts as ready.  That question is asked here rather than at the call
+    site: a sink answers it in code of its own, and this runs with an exception
+    in flight that no answer of its may replace.
+    """
+    if not getattr(loki, "enabled", True):
+        return
+    event["level"] = _event_level(event)
+    if event["level"] != "info":
+        event["response_body"] = _bounded_body(resp, token)
+    loki.push(event)
 
 
 def parse_connection(extra: dict) -> AvitoConnectionConfig:
@@ -673,10 +807,9 @@ class AvitoHook(BaseHook):
         reports ``None`` there, which is acceptable for a diagnostic field and
         keeps the request path free of a connection read that can raise.
         """
-        url = "https://api.avito.ru/cpa/v2/callsByTime"
-        # `Content-Type` is spelled out here so that this dict is the whole of
-        # what the provider sends, and the event's copy of it is the whole
-        # request as well.
+        # `Content-Type` is spelled out here so that this dict names every
+        # header the provider chooses, and the event's copy of it names them
+        # all too; the connection headers `requests` adds are outside it.
         headers = {
             "Authorization": f"Bearer {token}",
             "X-Source": "airflow-provider-avito",
@@ -697,7 +830,6 @@ class AvitoHook(BaseHook):
                 max_attempts=max_attempts,
                 after_refresh=after_refresh,
                 account_id=self._resolved_account_id,
-                url=url,
             )
             # The request as it goes out, the bearer token reduced to a mask:
             # reading the event tells which token made the call and lets the
@@ -716,12 +848,12 @@ class AvitoHook(BaseHook):
             resp: requests.Response | None = None
             try:
                 try:
-                    resp = requests.post(url, json=body, headers=headers, timeout=30)
+                    resp = requests.post(_CALLS_URL, json=body, headers=headers, timeout=30)
                 except requests.RequestException as e:
                     _stamp_duration(event, started)
                     event["outcome"] = "network_error"
                     _record_exception(event, e)
-                    raise AirflowException(f"Request to {url} failed: {e}") from e
+                    raise AirflowException(f"Request to {_CALLS_URL} failed: {e}") from e
 
                 _stamp_duration(event, started)
                 event["http_status"] = resp.status_code
@@ -758,13 +890,14 @@ class AvitoHook(BaseHook):
                         retry_delay = _BACKOFF_DELAYS[attempt]
                     else:
                         raise AirflowException(
-                            f"Avito API returned {resp.status_code} for {url} "
+                            f"Avito API returned {resp.status_code} for {_CALLS_URL} "
                             f"(attempt {attempt + 1})"
                         )
                 else:
                     event["outcome"] = "http_error"
                     raise AirflowException(
-                        f"Avito API error {resp.status_code} for {url}: {resp.text[:200]}"
+                        f"Avito API error {resp.status_code} for {_CALLS_URL}: "
+                        f"{resp.text[:200]}"
                     )
             except BaseException as e:
                 # Safety net: record what escaped, then let the original exception
@@ -777,24 +910,17 @@ class AvitoHook(BaseHook):
                     event["outcome"] = "unexpected_error"
                 raise
             finally:
-                # An interruption on its way out means the task is being stopped, and
-                # the alarm or signal behind it fires once: sending the event here
-                # would hold the stop for the length of a push. The attempt that a
-                # stop cut short goes unreported, deliberately — the reason for it is
-                # in the Airflow task log.
+                # An interruption on its way out means the task is being
+                # stopped, with the alarm or signal behind it firing once:
+                # pushing here would hold the stop for the length of a push, so
+                # the attempt a stop cut short goes unreported, deliberately —
+                # the reason for it is in the Airflow task log.
                 in_flight = sys.exc_info()[1]
                 if self._loki is not None and (
                     in_flight is None or isinstance(in_flight, Exception)
                 ):
                     try:
-                        # The level table is the content policy as well as the
-                        # severity: an intelligible answer stays in the process,
-                        # everything else travels with its body. Moving a row
-                        # between levels changes what leaves the process.
-                        event["level"] = _event_level(event)
-                        if event["level"] != "info":
-                            event["response_body"] = _bounded_body(resp, token)
-                        self._loki.push(event)
+                        _emit_event(self._loki, event, resp, token)
                     except Exception as diag_error:
                         # Defense in depth: a raise here would replace the exception
                         # in flight, so everything diagnostics does — reading the

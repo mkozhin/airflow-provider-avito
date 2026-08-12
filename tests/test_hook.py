@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from collections.abc import Callable
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from typing import NamedTuple
 from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
@@ -18,6 +20,7 @@ from airflow_provider_avito.hooks.avito import (
     _OUTCOME_UNKNOWN,
     _PAGE_LIMIT,
     _TOKEN_HEAD,
+    _TOKEN_MIN_LENGTH,
     _TOKEN_REDACTED,
     _TOKEN_TAIL,
     _TRUNCATED_SUFFIX,
@@ -73,7 +76,6 @@ def _mock_response(
     resp.json.return_value = json_data if json_data is not None else {}
     resp.text = str(json_data)
     # The bytes a real response carries, so a body read gets a body.
-    resp.encoding = "utf-8"
     resp.content = resp.text.encode()
     resp.headers = headers or {}
     return resp
@@ -1000,6 +1002,21 @@ class TestMaskToken:
 
         assert _mask_token(token) == "***"
 
+    def test_a_token_the_mask_would_almost_spell_out_is_replaced_whole(self):
+        """One character longer than the mask is not a masked token."""
+        token = "a" * (_TOKEN_HEAD + _TOKEN_TAIL + 1)
+
+        assert _mask_token(token) == "***"
+
+    def test_the_shortest_described_token_hides_as_much_as_it_shows(self):
+        token = "abcdef" + "0123456789" + "wxyz"
+        assert len(token) == _TOKEN_MIN_LENGTH
+
+        result = _mask_token(token)
+
+        assert result == "abcdef…wxyz"
+        assert "0123456789" not in result
+
     def test_a_shorter_token_is_replaced_whole(self):
         assert _mask_token("short") == "***"
 
@@ -1225,14 +1242,14 @@ class TestBoundedHeader:
 
 
 class _SlicedBytes:
-    """Bytes that remember the slice asked of them and hand back only that."""
+    """Bytes that remember every slice asked of them and hand back only that."""
 
     def __init__(self, data: bytes) -> None:
         self._data = data
-        self.slice_stop: int | None = None
+        self.slice_stops: list[int] = []
 
     def __getitem__(self, item: slice) -> bytes:
-        self.slice_stop = item.stop
+        self.slice_stops.append(item.stop)
         return self._data[item]
 
 
@@ -1240,11 +1257,18 @@ class _BodySpy:
     """A response stand-in that counts every read of ``.text``.
 
     The shared ``_mock_response`` assigns ``text`` as a plain attribute, so a
-    read of it leaves no trace; here it does.
+    read of it leaves no trace; here it does.  ``charset`` is what the server
+    named in ``Content-Type``; ``None`` is an answer that named none, and
+    ``.encoding`` then holds the ``ISO-8859-1`` that ``requests`` guesses for a
+    ``text/*`` answer.
     """
 
-    def __init__(self, data: bytes, encoding: str | None = "utf-8") -> None:
-        self.encoding = encoding
+    def __init__(self, data: bytes, charset: str | None = None) -> None:
+        content_type = "text/html"
+        if charset is not None:
+            content_type = f"{content_type}; charset={charset}"
+        self.headers = {"Content-Type": content_type}
+        self.encoding = charset or "ISO-8859-1"
         self.content_bytes = _SlicedBytes(data)
         self._data = data
         self.text_reads = 0
@@ -1256,7 +1280,7 @@ class _BodySpy:
     @property
     def text(self) -> str:
         self.text_reads += 1
-        return self._data.decode(self.encoding or "utf-8", errors="replace")
+        return self._data.decode(self.encoding, errors="replace")
 
 
 class TestBoundedBody:
@@ -1282,14 +1306,21 @@ class TestBoundedBody:
         assert len(result) == _BODY_LIMIT
         assert result.endswith(_TRUNCATED_SUFFIX)
 
-    def test_the_body_is_read_as_a_bounded_slice_of_bytes(self):
-        """Cost follows the limit, not the size of the answer, and ``.text`` stays shut."""
+    def test_the_body_is_decoded_from_a_bounded_slice_of_bytes(self):
+        """The decode is what the slice bounds: ``.text`` is never asked for the whole.
+
+        A wide answer is already in memory by the time it gets here, so the
+        saving is the work done on it — the charset pass and the copy — not the
+        transfer.
+        """
         resp = _BodySpy(b"y" * (_BODY_LIMIT * 40))
 
         result = _bounded_body(resp, "tok")
 
         assert resp.text_reads == 0
-        assert resp.content_bytes.slice_stop == _BODY_LIMIT * 4
+        # Bounded, and wide enough to yield `_BODY_LIMIT` characters of any
+        # width; the one byte past the budget is the probe for a longer answer.
+        assert _BODY_LIMIT <= max(resp.content_bytes.slice_stops) <= _BODY_LIMIT * 4 + 1
         assert len(result) == _BODY_LIMIT
 
     def test_a_missing_response_is_the_absence_of_a_value(self):
@@ -1297,26 +1328,81 @@ class TestBoundedBody:
 
     def test_a_body_that_cannot_be_read_is_the_absence_of_a_value(self):
         class Unreadable:
-            encoding = "utf-8"
-
             @property
             def content(self) -> bytes:
                 raise RuntimeError("connection reset")
 
         assert _bounded_body(Unreadable(), "tok") is None
 
-    def test_an_unknown_declared_encoding_is_the_absence_of_a_value(self):
-        resp = _BodySpy(b"{}", encoding="no-such-codec")
+    def test_a_charset_python_does_not_know_is_read_as_utf_8(self):
+        """A body no one can read is worth less than one read on a good assumption."""
+        resp = _BodySpy('{"m": "привет"}'.encode(), charset="utf8mb4")
 
-        assert _bounded_body(resp, "tok") is None
+        assert _bounded_body(resp, "tok") == '{"m": "привет"}'
+
+    def test_an_answer_that_declared_no_charset_is_read_as_utf_8(self):
+        """A proxy's Russian-language error page is the answer this field exists to show.
+
+        `requests` fills `ISO-8859-1` in for any `text/*` answer that names no
+        charset, and believing that guess would deliver the page as mojibake.
+        """
+        resp = _BodySpy('{"m": "привет"}'.encode())
+
+        assert resp.encoding == "ISO-8859-1"  # the guess `requests` would offer
+        assert _bounded_body(resp, "tok") == '{"m": "привет"}'
+
+    @pytest.mark.parametrize(
+        "content_type",
+        [
+            "text/html; charset=ISO-8859-1",
+            "text/html;charset=iso-8859-1",
+            'text/html; charset="ISO-8859-1"',
+        ],
+    )
+    def test_a_latin_1_charset_the_server_named_is_honoured(self, content_type):
+        """The same name means a statement here and a guess above; only the header tells."""
+        page = "Fehler: ungültige Anfrage"
+        resp = _BodySpy(page.encode("iso-8859-1"), charset="iso-8859-1")
+        resp.headers = {"Content-Type": content_type}
+
+        assert _bounded_body(resp, "tok") == page
+
+    def test_a_real_response_that_declared_no_charset_arrives_readable(self):
+        """The answer `.text` renders as mojibake: an error page served as `text/html`."""
+        resp = requests.models.Response()
+        resp.status_code = 502
+        resp._content = '{"m": "привет"}'.encode()
+        resp.headers = requests.structures.CaseInsensitiveDict(
+            {"Content-Type": "text/html"}
+        )
+        resp.encoding = requests.utils.get_encoding_from_headers(resp.headers)
+        assert resp.encoding == "ISO-8859-1"  # `requests` guessed, the server did not say
+        assert "привет" not in resp.text  # what `.text` would have put in the event
+
+        assert _bounded_body(resp, "tok") == '{"m": "привет"}'
+
+    def test_a_charset_the_server_named_itself_is_honoured(self):
+        resp = _BodySpy("привет".encode("cp1251"), charset="windows-1251")
+
+        assert _bounded_body(resp, "tok") == "привет"
 
     def test_a_body_that_decodes_to_a_non_str_is_the_absence_of_a_value(self):
-        resp = MagicMock()
-        resp.encoding = "utf-8"
+        """A response of unknown provenance: the search for the token never runs on it."""
 
-        assert _bounded_body(resp, "tok") is None
+        class Decoded:
+            def decode(self, *args, **kwargs) -> object:
+                return object()
 
-    def test_bytes_invalid_in_the_declared_encoding_become_replacement_characters(self):
+        class Sliceable:
+            def __getitem__(self, item: slice) -> Decoded:
+                return Decoded()
+
+        class Resp:
+            content = Sliceable()
+
+        assert _bounded_body(Resp(), "tok") is None
+
+    def test_bytes_invalid_in_the_assumed_encoding_become_replacement_characters(self):
         resp = _BodySpy(b'{"m": "\xff\xfe"}')
 
         result = _bounded_body(resp, "tok")
@@ -1333,6 +1419,36 @@ class TestBoundedBody:
         assert result.startswith("x\U0001f600")
         assert result.endswith(_TRUNCATED_SUFFIX)
 
+    def test_a_body_of_four_byte_characters_says_it_was_cut(self):
+        """Four bytes per character decode the slice to exactly the budget in characters.
+
+        The length of the text alone would read as a whole answer; the bytes
+        past the slice are what say otherwise.
+        """
+        resp = _BodySpy("\U0001f600".encode() * (_BODY_LIMIT + 8))
+
+        result = _bounded_body(resp, "tok")
+
+        assert len(result) == _BODY_LIMIT
+        assert result.endswith(_TRUNCATED_SUFFIX)
+
+    def test_a_utf_32_body_says_it_was_cut(self):
+        """The same width reached through the charset the server named."""
+        body = "q" * (_BODY_LIMIT + 8)
+        resp = _BodySpy(body.encode("utf-32-le"), charset="utf-32-le")
+
+        result = _bounded_body(resp, "tok")
+
+        assert len(result) == _BODY_LIMIT
+        assert result.endswith(_TRUNCATED_SUFFIX)
+
+    def test_a_body_that_fills_the_byte_budget_exactly_is_whole(self):
+        """Nothing was left behind, so nothing marks the end."""
+        body = "\U0001f600" * _BODY_LIMIT
+        resp = _BodySpy(body.encode())
+
+        assert _bounded_body(resp, "tok") == body
+
     def test_an_echoed_token_is_cut_out_of_the_body(self):
         token = "eyJhbGciOiJIUzI1NiJ9c4f2"
         body = f'{{"error": {{"message": "Bearer {token} rejected", "hdr": "{token}"}}}}'
@@ -1343,11 +1459,84 @@ class TestBoundedBody:
         assert token not in result
         assert result.count(_TOKEN_REDACTED) == 2
 
-    @pytest.mark.parametrize("token", [None, "", 12345, b"tok", ["tok"], _HostileStr("tok")])
+    @pytest.mark.parametrize("charset", ["utf-16", "utf-16-be", "utf-32-le"])
+    def test_an_answer_that_hides_the_token_in_its_encoding_costs_the_body(self, charset):
+        """Read as UTF-8, such an answer spells the token out between NULs.
+
+        The search for the value cannot reach it there, so the whole body stays
+        behind: the token outranks the diagnostic.
+        """
+        token = "eyJhbGciOiJIUzI1NiJ9c4f2"
+        resp = _BodySpy(f'{{"error": "Bearer {token} rejected"}}'.encode(charset))
+
+        assert _bounded_body(resp, token) is None
+
+    @pytest.mark.parametrize("charset", ["utf-16", "utf-16-be", "utf-32-le"])
+    def test_the_same_answer_with_its_charset_named_is_read_and_redacted(self, charset):
+        """Named, the encoding is honoured and the token goes the usual way."""
+        token = "eyJhbGciOiJIUzI1NiJ9c4f2"
+        body = f'{{"error": "Bearer {token} rejected"}}'
+        resp = _BodySpy(body.encode(charset), charset=charset)
+
+        assert _bounded_body(resp, token) == body.replace(token, _TOKEN_REDACTED)
+
+    def test_a_token_the_slice_cut_in_half_leaves_the_same_marker(self):
+        """Where the slice landed does not decide what the event carries."""
+        token = "eyJhbGciOiJIUzI1NiJ9" + "a" * 80
+        cut = _BODY_LIMIT * 4
+        whole, fragment = divmod(cut, len(token))
+        resp = _BodySpy((token * (whole + 1)).encode())
+
+        result = _bounded_body(resp, token)
+
+        assert fragment  # the slice really does land inside the last one
+        assert result == _TOKEN_REDACTED * (whole + 1) + _TRUNCATED_SUFFIX
+
+    def test_no_beginning_of_a_cut_token_is_left_at_the_end(self):
+        """The case that made a fragment visible: many echoes, the last one cut.
+
+        Redacting the whole occurrences shrinks the text well below
+        :data:`_BODY_LIMIT`, so the piece the slice left is the last thing in
+        the body, ahead of the mark that says the body was cut.
+        """
+        token = "eyJhbGciOiJIUzI1NiJ9." + "z" * 470
+        unit = token + "|"
+        units, remainder = divmod(_BODY_LIMIT * 4, len(unit))
+        resp = _BodySpy((unit * (units + 1)).encode())
+
+        result = _bounded_body(resp, token)
+
+        assert 0 < remainder < len(token)  # the slice lands inside the last token
+        assert len(result) < _BODY_LIMIT  # the truncation is not what removes it
+        assert result == (
+            (_TOKEN_REDACTED + "|") * units + _TOKEN_REDACTED + _TRUNCATED_SUFFIX
+        )
+        assert not any(
+            result.removesuffix(_TRUNCATED_SUFFIX)
+            .removesuffix(_TOKEN_REDACTED)
+            .endswith(token[:size])
+            for size in range(1, len(token))
+        )
+
+    def test_a_whole_body_that_merely_starts_the_token_at_its_end_is_kept(self):
+        """Nothing was cut, so the tail is the answer's own text, not a fragment."""
+        token = "eyJhbGciOiJIUzI1NiJ9c4f2"
+        body = '{"error": "unexpected token ey'
+        resp = _BodySpy(body.encode())
+
+        assert _bounded_body(resp, token) == body
+
+    @pytest.mark.parametrize("token", [None, "", 12345, b"tok", ["tok"]])
     def test_a_token_that_is_not_a_usable_string_leaves_the_body_alone(self, token):
         resp = _BodySpy(b'{"result": {"calls": []}}')
 
         assert _bounded_body(resp, token) == '{"result": {"calls": []}}'
+
+    def test_a_token_that_answers_with_code_of_its_own_costs_the_body(self):
+        """A hostile token stops the event's body, never the request it instruments."""
+        resp = _BodySpy(b'{"result": {"calls": []}}')
+
+        assert _bounded_body(resp, _HostileStr("tok")) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1620,9 +1809,13 @@ _DT_FROM = "2026-06-09T00:00:00+03:00"
 #: A token shaped like the real one, long enough for both ends of the mask.
 _JWT_TOKEN = "eyJhbGciOiJIUzI1NiJ9.payload.c4f2"
 
+#: A second token of the same shape: the one a refresh puts in place of the first.
+_JWT_TOKEN_2 = "eyJhbGciOiJIUzI1NiJ9.payload.9a1b"
+
 #: The exact form the event carries for :data:`_JWT_TOKEN`; it goes into the
 #: README, so it is asserted literally rather than rebuilt from the constants.
 _MASKED_JWT = "Bearer eyJhbG…c4f2"
+_MASKED_JWT_2 = "Bearer eyJhbG…9a1b"
 
 #: Every key a pushed event carries in schema version 2.
 _EVENT_SCHEMA_KEYS = {
@@ -1655,9 +1848,31 @@ _EVENT_SCHEMA_KEYS = {
 }
 
 
+class _PushLog:
+    """Keeps a copy of every event as it was handed to ``push``.
+
+    The hook pushes the dict it has been filling in, and a test reading it back
+    out of ``call_args_list`` would see that dict at the end of the run — so a
+    field filled after the push would read exactly like one filled before it.
+    A copy taken here is what Loki was given.  ``then`` runs afterwards, for a
+    test that watches the pushes as they happen rather than reading them back.
+    """
+
+    def __init__(self, then: Callable[[dict], None] | None = None) -> None:
+        self.events: list[dict] = []
+        self._then = then
+
+    def __call__(self, event: dict) -> None:
+        self.events.append(copy.deepcopy(event))
+        if self._then is not None:
+            self._then(event)
+
+
 def _loki_mock() -> MagicMock:
     """A stand-in bound to the real LokiClient API, so a changed `push` breaks the tests."""
-    return create_autospec(LokiClient, instance=True)
+    mock = create_autospec(LokiClient, instance=True)
+    mock.push.side_effect = _PushLog()
+    return mock
 
 
 def _make_hook_with_loki(login: str | None = None) -> AvitoHook:
@@ -1668,7 +1883,8 @@ def _make_hook_with_loki(login: str | None = None) -> AvitoHook:
 
 
 def _events(hook: AvitoHook) -> list[dict]:
-    return [call.args[0] for call in hook._loki.push.call_args_list]
+    """The events as they were pushed — see :class:`_PushLog` for why not by reference."""
+    return hook._loki.push.side_effect.events
 
 
 def _only_event(hook: AvitoHook) -> dict:
@@ -1707,7 +1923,6 @@ class TestMakeRequestEventOutcomes:
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, {"calls": []})):
             hook._make_request("tok", 0, _DT_FROM)
-        assert len(_EVENT_SCHEMA_KEYS) == 26
         assert set(_only_event(hook)) == _EVENT_SCHEMA_KEYS
 
     def test_the_key_set_is_the_same_whatever_happened(self):
@@ -1897,18 +2112,24 @@ class TestMakeRequestEventOutcomes:
         assert event["exception_type"] == "ValueError"
         assert event["exception_message"] is None
 
-    def test_the_unparsed_body_never_reaches_the_event(self):
+    def test_the_unparsed_body_travels_while_the_message_stays_a_description(self):
+        """The document is the point of `response_body`; `exception_message` describes."""
         hook = _make_hook_with_loki()
         body = '{"phone": "+79001234567", "secret": "SEKRET"'
         resp = _mock_response(200)
         resp.text = body
+        resp.content = body.encode()
         resp.json.side_effect = json.JSONDecodeError("Expecting ',' delimiter", body, len(body))
         with patch("requests.post", return_value=resp):
             with pytest.raises(json.JSONDecodeError):
                 hook._make_request("tok", 0, _DT_FROM)
-        rendered = json.dumps(_only_event(hook), ensure_ascii=False, default=str)
-        assert "+79001234567" not in rendered
-        assert "SEKRET" not in rendered
+        event = _only_event(hook)
+        assert event["response_body"] == body
+        assert event["exception_message"] == (
+            "Expecting ',' delimiter: line 1 column 45 (char 44)"
+        )
+        assert "+79001234567" not in event["exception_message"]
+        assert "SEKRET" not in event["exception_message"]
 
     def test_non_dict_body_is_unexpected_error(self):
         hook = _make_hook_with_loki()
@@ -2099,25 +2320,31 @@ class TestMakeRequestEventPrivacy:
             assert marker not in rendered
 
     @pytest.mark.parametrize(
-        "post_kwargs, expected",
+        "make_post_kwargs, expected",
         [
-            ({"return_value": _mock_response(200, {"calls": [_sample_call()]})}, None),
+            (lambda: {"return_value": _mock_response(200, {"calls": [_sample_call()]})}, None),
             (
-                {"return_value": _mock_response(200, {"error": {"code": 1, "message": "m"}})},
+                lambda: {
+                    "return_value": _mock_response(200, {"error": {"code": 1, "message": "m"}})
+                },
                 AirflowException,
             ),
-            ({"return_value": _mock_response(400, {"x": 1})}, AirflowException),
-            ({"return_value": _mock_response(401)}, _AvitoAuthError),
-            ({"side_effect": requests.ConnectTimeout("timed out")}, AirflowException),
+            (lambda: {"return_value": _mock_response(400, {"x": 1})}, AirflowException),
+            (lambda: {"return_value": _mock_response(401)}, _AvitoAuthError),
+            (lambda: {"side_effect": requests.ConnectTimeout("timed out")}, AirflowException),
         ],
         ids=["success", "api_error", "http_error", "auth_error", "network_error"],
     )
     def test_the_authorization_header_carries_a_mask_whatever_the_outcome(
-        self, post_kwargs, expected
+        self, make_post_kwargs, expected
     ):
-        """`request_headers` is one of the two channels the token guarantee covers."""
+        """`request_headers` is one of the two channels the token guarantee covers.
+
+        The answers are built per test rather than at collection time: a mock
+        shared by the whole session would carry one run's state into the next.
+        """
         hook = _make_hook_with_loki()
-        with patch("requests.post", **post_kwargs):
+        with patch("requests.post", **make_post_kwargs()):
             with pytest.raises(expected) if expected else nullcontext():
                 hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
         header = _only_event(hook)["request_headers"]["Authorization"]
@@ -2234,9 +2461,9 @@ def _make_hook_with_loki_and_token(login: str | None = None) -> AvitoHook:
     of the patched ``requests.post`` side_effect — only callsByTime attempts do.
     """
     hook = _make_hook_with_loki(login=login)
-    hook._token = "tok"
+    hook._token = _JWT_TOKEN
     hook._get_credentials = MagicMock(return_value=("cid", "csec"))
-    hook._fetch_token = MagicMock(return_value="new_tok")
+    hook._fetch_token = MagicMock(return_value=_JWT_TOKEN_2)
     return hook
 
 
@@ -2244,7 +2471,9 @@ class TestMakeRequestRetryEvents:
     def test_retryable_status_then_success_pushes_before_every_sleep(self):
         hook = _make_hook_with_loki()
         order: list[tuple[str, object]] = []
-        hook._loki.push.side_effect = lambda event: order.append(("push", event["attempt"]))
+        hook._loki.push.side_effect = _PushLog(
+            lambda event: order.append(("push", event["attempt"]))
+        )
         fail = _mock_response(503)
         ok = _mock_response(200, {"calls": []})
 
@@ -2301,7 +2530,10 @@ class TestMakeRequestRetryEvents:
         # Each event owns its copies, so none of them shares mutable state.
         assert len({id(e["request_headers"]) for e in events}) == 3
         assert len({id(e["request_body"]) for e in events}) == 3
-        assert all(e["request_body"] == post.call_args.kwargs["json"] for e in events)
+        # Each event describes the attempt it belongs to, not the last one made.
+        assert [e["request_body"] for e in events] == [
+            call.kwargs["json"] for call in post.call_args_list
+        ]
 
 
 class TestRequestCallsPageEvents:
@@ -2314,7 +2546,7 @@ class TestRequestCallsPageEvents:
             result = hook._request_calls_page(0, _DT_FROM)
 
         assert result == ok_body
-        assert hook._token == "new_tok"
+        assert hook._token == _JWT_TOKEN_2
         hook._fetch_token.assert_called_once_with("cid", "csec")
         events = _events(hook)
         assert [e["outcome"] for e in events] == ["auth_error", "success"]
@@ -2359,6 +2591,28 @@ class TestRequestCallsPageEvents:
         events = _events(hook)
         assert [e["attempt"] for e in events] == [1, 1]
         assert [e["after_token_refresh"] for e in events] == [False, True]
+
+    def test_each_call_of_the_auth_cycle_masks_the_token_it_made(self):
+        """Two calls, two tokens: the event of each covers the one that call used.
+
+        The guarantee is per request — a retry that masked the token it
+        replaced would leave the live one whole in an answer that echoed it.
+        """
+        hook = _make_hook_with_loki_and_token()
+        echo = f'{{"error": "Bearer {_JWT_TOKEN_2} is not valid"}}'
+        refused = _mock_response(401)
+        refused.text = echo
+        refused.content = echo.encode()
+
+        with patch("requests.post", side_effect=[_mock_response(401), refused]):
+            with pytest.raises(AirflowException, match="after token refresh"):
+                hook._request_calls_page(0, _DT_FROM)
+
+        first, retry = _events(hook)
+        assert first["request_headers"]["Authorization"] == _MASKED_JWT
+        assert retry["request_headers"]["Authorization"] == _MASKED_JWT_2
+        assert _JWT_TOKEN_2 not in retry["response_body"]
+        assert _TOKEN_REDACTED in retry["response_body"]
 
     def test_a_direct_request_reports_no_refresh_behind_it(self):
         """The default keeps callers that own no auth cycle out of the error half."""
@@ -2474,7 +2728,9 @@ class _ResponseSpy:
 
     The shared ``_mock_response`` assigns ``text`` as a plain attribute, so an
     assertion that the body went untouched would hold whatever the code did;
-    here every read of ``text`` or ``content`` is counted.
+    here every read of ``text`` or ``content`` is counted, and the reads of
+    ``content`` — the channel the event's body comes through — separately as
+    well.
     """
 
     def __init__(
@@ -2488,9 +2744,9 @@ class _ResponseSpy:
         self._json = {} if json_data is None else json_data
         self._json_error = json_error
         self.headers = headers or {}
-        self.encoding = "utf-8"
         self._raw = json.dumps(self._json, ensure_ascii=False).encode()
         self.body_reads = 0
+        self.content_reads = 0
 
     def json(self) -> object:
         if self._json_error is not None:
@@ -2505,6 +2761,7 @@ class _ResponseSpy:
     @property
     def content(self) -> bytes:
         self.body_reads += 1
+        self.content_reads += 1
         return self._raw
 
 
@@ -2536,21 +2793,50 @@ class TestBodyIsReadOnlyForAnEventThatTravels:
         assert resp.body_reads == 0
         hook._loki.push.assert_not_called()
 
+    def test_a_sink_that_gave_up_is_not_answered_with_a_body_it_would_drop(self):
+        """The circuit breaker fires once, and the attempts after it cost nothing.
+
+        A disabled client drops the event on arrival, so filling one in would
+        be the same held-up attempt for the same nothing.
+        """
+        hook = _make_hook()
+        hook._loki = LokiClient(conn_id="loki_test")
+        first, second = _ResponseSpy(400, {"e": 1}), _ResponseSpy(400, {"e": 2})
+
+        with patch(
+            "airflow.hooks.base.BaseHook.get_connection",
+            side_effect=Exception("no such connection"),
+        ):
+            for resp in (first, second):
+                with patch("requests.post", return_value=resp):
+                    with pytest.raises(AirflowException):
+                        hook._make_request("tok", 0, _DT_FROM)
+
+        assert not hook._loki.enabled
+        # `.text[:200]` for the exception message is read either way, one read
+        # each; `.content` is what the event's body costs, and only the attempt
+        # whose event travels pays it.
+        assert (first.body_reads - first.content_reads, second.body_reads) == (1, 1)
+        assert first.content_reads > 0
+        assert second.content_reads == 0
+
     def test_a_network_error_reports_no_body_of_the_previous_attempt(self):
         """`resp` belongs to the attempt: the retry that never answered has none."""
         hook = _make_hook_with_loki()
         failure = requests.RequestException("connection reset")
+        body = '{"error": "service unavailable"}'
+        answered = _mock_response(503)
+        answered.text = body
+        answered.content = body.encode()
 
-        with patch(
-            "requests.post", side_effect=[_mock_response(503, {"e": 1}), failure]
-        ):
+        with patch("requests.post", side_effect=[answered, failure]):
             with patch("time.sleep"):
                 with pytest.raises(AirflowException):
                     hook._make_request("tok", 0, _DT_FROM)
 
         first, second = _events(hook)
         assert first["outcome"] == "retryable_error"
-        assert first["response_body"] == "{'e': 1}"
+        assert first["response_body"] == body
         assert second["outcome"] == "network_error"
         assert second["response_body"] is None
 
@@ -2593,109 +2879,6 @@ class TestResponseBodyContract:
         assert event["level"] == "info"
         assert event["response_body"] is None
         assert resp.body_reads == 0
-
-    @pytest.mark.parametrize(
-        "offset, make_responses, outcome, level, index",
-        [
-            pytest.param(
-                0,
-                lambda: [_mock_response(200, _marked({"calls": []}))],
-                "success",
-                "warn",
-                0,
-                id="empty_first_page",
-            ),
-            pytest.param(
-                0,
-                lambda: [
-                    _mock_response(
-                        200, _marked({"calls": [], "error": {"code": 1, "message": "bad"}})
-                    )
-                ],
-                "api_error",
-                "error",
-                0,
-                id="api_error",
-            ),
-            pytest.param(
-                0,
-                lambda: [_undecodable_response()],
-                "invalid_json",
-                "error",
-                0,
-                id="invalid_json",
-            ),
-            pytest.param(
-                0,
-                lambda: [_mock_response(400, _marked({}))],
-                "http_error",
-                "error",
-                0,
-                id="http_error",
-            ),
-            pytest.param(
-                0,
-                lambda: [_mock_response(200, _marked({}))],
-                "empty_shape",
-                "error",
-                0,
-                id="empty_shape_on_the_first_page",
-            ),
-            pytest.param(
-                1000,
-                lambda: [_mock_response(200, _marked({}))],
-                "empty_shape",
-                "error",
-                0,
-                id="empty_shape_past_the_first_page",
-            ),
-            pytest.param(
-                0,
-                lambda: [
-                    _mock_response(503, _marked({})),
-                    _mock_response(200, {"calls": [_sample_call()]}),
-                ],
-                "retryable_error",
-                "warn",
-                0,
-                id="retryable_with_attempts_left",
-            ),
-            pytest.param(
-                0,
-                lambda: [_mock_response(503, _marked({})) for _ in range(4)],
-                "retryable_error",
-                "error",
-                -1,
-                id="retryable_exhausted",
-            ),
-        ],
-    )
-    def test_an_answer_that_needs_attention_travels_with_its_body(
-        self, offset, make_responses, outcome, level, index
-    ):
-        hook = _make_hook_with_loki()
-
-        with patch("requests.post", side_effect=make_responses()):
-            with patch("time.sleep"):
-                with suppress(Exception):
-                    hook._make_request("tok", offset, _DT_FROM)
-
-        event = _events(hook)[index]
-        assert event["outcome"] == outcome
-        assert event["level"] == level
-        assert _BODY_MARK in event["response_body"]
-
-    def test_a_request_that_was_never_answered_reports_no_body(self):
-        hook = _make_hook_with_loki()
-
-        with patch("requests.post", side_effect=requests.ConnectTimeout("timed out")):
-            with pytest.raises(AirflowException):
-                hook._make_request("tok", 0, _DT_FROM)
-
-        event = _only_event(hook)
-        assert event["outcome"] == "network_error"
-        assert event["level"] == "error"
-        assert event["response_body"] is None
 
     def test_a_body_that_echoes_the_token_carries_the_redaction_instead(self):
         """`response_body` is the second channel the token guarantee covers."""
@@ -2750,31 +2933,6 @@ class TestResponseBodyContract:
         assert len(body) == _BODY_LIMIT
         assert body.endswith(_TRUNCATED_SUFFIX)
 
-    def test_every_pushed_event_carries_one_of_the_three_levels(self):
-        """A dashboard filters on `level`, so no outcome may arrive without one."""
-        hook = _make_hook_with_loki()
-        attempts = [
-            [_mock_response(200, {"calls": [_sample_call()]})],
-            [_mock_response(200, {})],
-            [_mock_response(200, {"error": {"code": 1, "message": "bad"}})],
-            [_mock_response(401)],
-            [_mock_response(400)],
-            [_undecodable_response()],
-            [_mock_response(503) for _ in range(4)],
-            [requests.ConnectTimeout("timed out")],
-            [_mock_response(200, ["a", "b"])],
-        ]
-
-        for responses in attempts:
-            with patch("requests.post", side_effect=responses):
-                with patch("time.sleep"):
-                    with suppress(Exception):
-                        hook._make_request("tok", 0, _DT_FROM)
-
-        events = _events(hook)
-        assert {e["outcome"] for e in events} == set(_ALL_OUTCOMES) - {_OUTCOME_UNKNOWN}
-        assert {e["level"] for e in events} == {"info", "warn", "error"}
-
 
 class _BytelessResponse:
     """An answer whose status and text are there, but whose bytes cannot be read.
@@ -2787,7 +2945,6 @@ class _BytelessResponse:
     def __init__(self, status_code: int) -> None:
         self.status_code = status_code
         self.headers: dict = {}
-        self.encoding = "utf-8"
         self.text = "{}"
 
     def json(self) -> dict:
@@ -2798,92 +2955,200 @@ class _BytelessResponse:
         raise requests.ConnectionError("connection reset")
 
 
-#: The contract read as pairs: for every outcome an attempt can end in, the
-#: level it carries and whether the raw answer travels with it.  Columns are
-#: offset, the request's place in the auth cycle, the answers, which event of
-#: the run to read, then the expected outcome, level and body.
+class _Case(NamedTuple):
+    """One row of the contract: an attempt, the event it leaves and what escapes.
+
+    ``id`` names the row in the parametrize ids, ``offset`` and ``after_refresh``
+    place the request, ``answers`` builds the sequence ``requests.post`` replies
+    with, and ``index`` picks the event of the run to read.  ``outcome``,
+    ``level`` and ``body_travels`` are what that event must say; ``raises`` is
+    the exception the call ends in, ``None`` where it returns.
+    """
+
+    id: str
+    offset: int
+    after_refresh: bool
+    answers: Callable[[], list]
+    index: int
+    outcome: str
+    level: str
+    body_travels: bool
+    raises: type[BaseException] | None
+
+
+#: The contract read as rows: for every outcome an attempt can end in, the
+#: level it carries, whether the raw answer travels with it, and what the
+#: caller sees.
 _LEVEL_AND_BODY = [
-    (
-        "page_with_records",
-        0, False, lambda: [_mock_response(200, {"calls": [_sample_call()]})], 0,
-        "success", "info", False,
+    _Case(
+        id="page_with_records",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_mock_response(200, {"calls": [_sample_call()]})],
+        index=0,
+        outcome="success",
+        level="info",
+        body_travels=False,
+        raises=None,
     ),
-    (
-        "pagination_terminator",
-        1000, False, lambda: [_mock_response(200, {"calls": []})], 0,
-        "success", "info", False,
+    _Case(
+        id="pagination_terminator",
+        offset=1000,
+        after_refresh=False,
+        answers=lambda: [_mock_response(200, {"calls": []})],
+        index=0,
+        outcome="success",
+        level="info",
+        body_travels=False,
+        raises=None,
     ),
-    (
-        "empty_first_page",
-        0, False, lambda: [_mock_response(200, _marked({"calls": []}))], 0,
-        "success", "warn", True,
+    _Case(
+        id="empty_first_page",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_mock_response(200, _marked({"calls": []}))],
+        index=0,
+        outcome="success",
+        level="warn",
+        body_travels=True,
+        raises=None,
     ),
-    (
-        "auth_error_before_the_refresh",
-        0, False, lambda: [_mock_response(401, _marked({}))], 0,
-        "auth_error", "warn", True,
+    _Case(
+        id="auth_error_before_the_refresh",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_mock_response(401, _marked({}))],
+        index=0,
+        outcome="auth_error",
+        level="warn",
+        body_travels=True,
+        raises=_AvitoAuthError,
     ),
-    (
-        "auth_error_after_the_refresh",
-        0, True, lambda: [_mock_response(401, _marked({}))], 0,
-        "auth_error", "error", True,
+    _Case(
+        id="auth_error_after_the_refresh",
+        offset=0,
+        after_refresh=True,
+        answers=lambda: [_mock_response(401, _marked({}))],
+        index=0,
+        outcome="auth_error",
+        level="error",
+        body_travels=True,
+        raises=_AvitoAuthError,
     ),
-    (
-        "empty_shape_on_the_first_page",
-        0, False, lambda: [_mock_response(200, _marked({}))], 0,
-        "empty_shape", "error", True,
+    _Case(
+        id="empty_shape_on_the_first_page",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_mock_response(200, _marked({}))],
+        index=0,
+        outcome="empty_shape",
+        level="error",
+        body_travels=True,
+        raises=None,
     ),
-    (
-        "empty_shape_past_the_first_page",
-        1000, False, lambda: [_mock_response(200, _marked({}))], 0,
-        "empty_shape", "error", True,
+    _Case(
+        id="empty_shape_past_the_first_page",
+        offset=1000,
+        after_refresh=False,
+        answers=lambda: [_mock_response(200, _marked({}))],
+        index=0,
+        outcome="empty_shape",
+        level="error",
+        body_travels=True,
+        raises=None,
     ),
-    (
-        "api_error",
-        0, False,
-        lambda: [
+    _Case(
+        id="api_error",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [
             _mock_response(200, _marked({"calls": [], "error": {"code": 1, "message": "no"}}))
         ],
-        0, "api_error", "error", True,
+        index=0,
+        outcome="api_error",
+        level="error",
+        body_travels=True,
+        raises=AirflowException,
     ),
-    (
-        "invalid_json",
-        0, False, lambda: [_undecodable_response()], 0,
-        "invalid_json", "error", True,
+    _Case(
+        id="invalid_json",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_undecodable_response()],
+        index=0,
+        outcome="invalid_json",
+        level="error",
+        body_travels=True,
+        raises=json.JSONDecodeError,
     ),
-    (
-        "http_error",
-        0, False, lambda: [_mock_response(400, _marked({}))], 0,
-        "http_error", "error", True,
+    _Case(
+        id="http_error",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_mock_response(400, _marked({}))],
+        index=0,
+        outcome="http_error",
+        level="error",
+        body_travels=True,
+        raises=AirflowException,
     ),
-    (
-        "retryable_with_attempts_left",
-        0, False,
-        lambda: [
+    _Case(
+        id="retryable_with_attempts_left",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [
             _mock_response(503, _marked({})),
             _mock_response(200, {"calls": [_sample_call()]}),
         ],
-        0, "retryable_error", "warn", True,
+        index=0,
+        outcome="retryable_error",
+        level="warn",
+        body_travels=True,
+        raises=None,
     ),
-    (
-        "retryable_exhausted",
-        0, False, lambda: [_mock_response(503, _marked({})) for _ in range(4)], -1,
-        "retryable_error", "error", True,
+    _Case(
+        id="retryable_exhausted",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_mock_response(503, _marked({})) for _ in range(4)],
+        index=-1,
+        outcome="retryable_error",
+        level="error",
+        body_travels=True,
+        raises=AirflowException,
     ),
-    (
-        "unexpected_error",
-        0, False, lambda: [_mock_response(200, ["a", _BODY_MARK])], 0,
-        "unexpected_error", "error", True,
+    _Case(
+        id="unexpected_error",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_mock_response(200, ["a", _BODY_MARK])],
+        index=0,
+        outcome="unexpected_error",
+        level="error",
+        body_travels=True,
+        raises=AttributeError,
     ),
-    (
-        "network_error",
-        0, False, lambda: [requests.ConnectTimeout("timed out")], 0,
-        "network_error", "error", False,
+    _Case(
+        id="network_error",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [requests.ConnectTimeout("timed out")],
+        index=0,
+        outcome="network_error",
+        level="error",
+        body_travels=False,
+        raises=AirflowException,
     ),
-    (
-        "an_answer_whose_bytes_are_gone",
-        0, False, lambda: [_BytelessResponse(400)], 0,
-        "http_error", "error", False,
+    _Case(
+        id="an_answer_whose_bytes_are_gone",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [_BytelessResponse(400)],
+        index=0,
+        outcome="http_error",
+        level="error",
+        body_travels=False,
+        raises=AirflowException,
     ),
 ]
 
@@ -2891,29 +3156,35 @@ _LEVEL_AND_BODY = [
 class TestLevelAndBodyAgreeOnEveryOutcome:
     """The contract table read end to end: every outcome, its level and its body.
 
-    The cases are asserted one by one elsewhere; here they stand together, so a
-    new outcome or a moved row shows up as a gap in the pair rather than as a
-    test nobody wrote.
+    One row is one whole answer to "what does this attempt do": the level it
+    reports, whether the raw answer travels with it, and what the caller is
+    left holding — so a moved row shows up as a mismatched pair rather than as
+    a test nobody wrote.
     """
 
+    def test_the_table_covers_every_outcome_an_attempt_can_reach(self):
+        """A new outcome has to be given a level and a body policy, not just a name."""
+        covered = {case.outcome for case in _LEVEL_AND_BODY}
+
+        assert covered == set(_ALL_OUTCOMES) - {_OUTCOME_UNKNOWN}
+        assert {case.level for case in _LEVEL_AND_BODY} == {"info", "warn", "error"}
+
     @pytest.mark.parametrize(
-        "offset, after_refresh, answers, index, outcome, level, body_travels",
-        [row[1:] for row in _LEVEL_AND_BODY],
-        ids=[row[0] for row in _LEVEL_AND_BODY],
+        "case", _LEVEL_AND_BODY, ids=[case.id for case in _LEVEL_AND_BODY]
     )
-    def test_the_level_decides_whether_the_answer_travels(
-        self, offset, after_refresh, answers, index, outcome, level, body_travels
-    ):
+    def test_the_level_decides_whether_the_answer_travels(self, case):
         hook = _make_hook_with_loki()
 
-        with patch("requests.post", side_effect=answers()):
+        with patch("requests.post", side_effect=case.answers()):
             with patch("time.sleep"):
-                with suppress(Exception):
-                    hook._make_request("tok", offset, _DT_FROM, after_refresh=after_refresh)
+                with pytest.raises(case.raises) if case.raises else nullcontext():
+                    hook._make_request(
+                        "tok", case.offset, _DT_FROM, after_refresh=case.after_refresh
+                    )
 
-        event = _events(hook)[index]
-        assert (event["outcome"], event["level"]) == (outcome, level)
-        if body_travels:
+        event = _events(hook)[case.index]
+        assert (event["outcome"], event["level"]) == (case.outcome, case.level)
+        if case.body_travels:
             assert _BODY_MARK in event["response_body"]
         else:
             assert event["response_body"] is None
@@ -2951,6 +3222,45 @@ class TestABrokenHelperOnlyCostsTheEvent:
 
         hook._loki.push.assert_not_called()
 
+    def test_a_sink_that_offers_push_alone_still_receives_the_event(self):
+        """`loki=` is a constructor argument, and `push` is all it ever had to answer."""
+        pushed = []
+
+        class PushOnlySink:
+            def push(self, event: dict) -> None:
+                pushed.append(event)
+
+        hook = _make_hook()
+        hook._loki = PushOnlySink()
+
+        with patch("requests.post", return_value=_mock_response(400, {"e": 1})):
+            with pytest.raises(AirflowException, match="Avito API error 400"):
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert len(pushed) == 1
+        assert pushed[0]["outcome"] == "http_error"
+
+    def test_a_sink_that_answers_enabled_with_code_of_its_own_costs_the_event(self):
+        """Asking the sink anything happens where the answer cannot reach the caller."""
+
+        class HostileSink:
+            @property
+            def enabled(self) -> bool:
+                raise RuntimeError("sink is broken")
+
+            def push(self, event: dict) -> None:
+                raise AssertionError("push must not be reached")
+
+        hook = _make_hook()
+        hook._loki = HostileSink()
+
+        with patch("requests.post", return_value=_mock_response(401)):
+            with pytest.raises(_AvitoAuthError, match="401 Unauthorized") as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
+
     def test_a_broken_helper_is_logged_as_a_type(self, caplog):
         hook = _make_hook_with_loki()
 
@@ -2987,11 +3297,8 @@ def _fingerprint(loki: object, answers: Callable[[], list]) -> tuple:
     Returns either the returned records or the escaping exception's type, text
     and cause type — everything a caller (or an alert) can observe.
     """
-    hook = _make_hook(login="acct")
+    hook = _make_hook_with_loki_and_token(login="acct")
     hook._loki = loki
-    hook._token = "tok"
-    hook._get_credentials = MagicMock(return_value=("cid", "csec"))
-    hook._fetch_token = MagicMock(return_value="fresh-token")
 
     with patch("requests.post", side_effect=answers()):
         with patch("time.sleep"):
@@ -3161,11 +3468,10 @@ def _run_get_calls(responses: list) -> tuple[AvitoHook, list[dict]]:
     Patches ``requests.post`` rather than ``_make_request``, so the run goes
     through the instrumented request and produces the events these tests are
     about.  ``time.sleep`` is patched because the endpoint's one-minute spacing
-    between pages is real time.
+    between pages is real time, and ``_fetch_token`` answers from memory so a
+    refresh takes no answer out of *responses*.
     """
-    hook = _make_hook_with_loki(login="acct")
-    hook._token = _JWT_TOKEN
-    hook._get_credentials = MagicMock(return_value=("cid", "csec"))
+    hook = _make_hook_with_loki_and_token(login="acct")
 
     with patch("requests.post", side_effect=responses):
         with patch("time.sleep"):
@@ -3224,6 +3530,36 @@ class TestAWholeRunThroughGetCalls:
         for event in events:
             assert event["request_headers"]["Authorization"] == _MASKED_JWT
             assert _JWT_TOKEN not in json.dumps(event)
+
+    def test_a_token_that_expires_mid_pagination_costs_one_warning_and_a_fresh_mask(self):
+        """The 401 lands past the first page, where a refreshed request is still routine.
+
+        The level rule reads ``after_token_refresh`` and ``offset`` together:
+        the expiry is a `warn`, and the page the fresh token brought back is the
+        terminator, so it stays `info`.
+        """
+        responses = [
+            _mock_response(200, _page(_PAGE_LIMIT)),
+            _mock_response(401),
+            _mock_response(200, {"result": {"calls": []}}),
+        ]
+
+        hook, collected = _run_get_calls(responses)
+
+        assert len(collected) == _PAGE_LIMIT
+        page, expired, terminator = _events(hook)
+        assert [e["offset"] for e in (page, expired, terminator)] == [
+            0,
+            _PAGE_LIMIT,
+            _PAGE_LIMIT,
+        ]
+        assert (expired["outcome"], expired["level"]) == ("auth_error", "warn")
+        assert expired["after_token_refresh"] is False
+        assert (terminator["outcome"], terminator["level"]) == ("success", "info")
+        assert terminator["after_token_refresh"] is True
+        # Each half of the cycle masks the token that made its own request.
+        assert expired["request_headers"]["Authorization"] == _MASKED_JWT
+        assert terminator["request_headers"]["Authorization"] == _MASKED_JWT_2
 
     def test_pagination_cut_short_is_an_error_carrying_the_body_that_cut_it(self):
         """The quiet failure: the export returns what it has and the event says why."""

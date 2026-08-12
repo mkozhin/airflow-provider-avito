@@ -470,7 +470,8 @@ class TestFailureHandling:
 
 
 #: Loki's default ceiling for one log line (`limits_config.max_line_size`), in
-#: bytes.  An installation may set its own; see the plan's Post-Completion note.
+#: bytes.  An installation may set its own; the README's "Raw response body"
+#: section tells the operator to check it before turning diagnostics on.
 _MAX_LINE_BYTES = 256 * 1024
 
 
@@ -483,9 +484,15 @@ def _pushed_line(mock_post: MagicMock) -> str:
 def _full_event(response_body: str) -> dict:
     """The largest event `_make_request` can build, answered by *response_body*.
 
-    Every bounded field sits at its budget and every optional one is filled, so
-    the measurement covers the event a bad day produces rather than a typical
-    one.
+    Every bounded field sits at its budget and every optional one is filled,
+    each free-text one with the character that costs the most bytes once JSON
+    has escaped it — a control character, at six bytes apiece — so the
+    measurement covers the event a bad day produces rather than a typical one.
+
+    The schema and the budgets come from the hook module, and the measurement
+    belongs here: how long a line the client may hand to Loki is a property of
+    the client, so the fixture is built from the widest event the hook can
+    produce.
     """
     event = _new_event(
         offset=249000,
@@ -494,7 +501,6 @@ def _full_event(response_body: str) -> dict:
         max_attempts=4,
         after_refresh=True,
         account_id="ак" * 32,
-        url="https://api.avito.ru/cpa/v2/callsByTime",
     )
     event.update(
         outcome="unexpected_error",
@@ -515,9 +521,9 @@ def _full_event(response_body: str) -> dict:
         calls_shape_ok=False,
         payload_kind="dict",
         error_code=1002,
-        error_message="ю" * _TEXT_LIMIT,
+        error_message="\x00" * _TEXT_LIMIT,
         exception_type="AirflowException",
-        exception_message="ю" * _TEXT_LIMIT,
+        exception_message="\x00" * _TEXT_LIMIT,
         rate_limit_limit="9" * _HEADER_LIMIT,
         rate_limit_remaining="0" * _HEADER_LIMIT,
         response_body=response_body,

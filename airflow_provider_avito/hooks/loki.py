@@ -119,6 +119,16 @@ class LokiClient:
         self._disabled = False
         self._target: tuple[str, tuple[str, str] | None] | None = None
 
+    @property
+    def enabled(self) -> bool:
+        """Whether a push would still be attempted, or the breaker has tripped.
+
+        A caller that pays to fill an event — reading and decoding the raw
+        answer — asks first, so a run that has already lost Loki does not keep
+        assembling events for a sink that drops them on arrival.
+        """
+        return not self._disabled
+
     def push(self, event: dict) -> None:
         """Send *event* to Loki as a single log line.
 

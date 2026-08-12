@@ -128,7 +128,7 @@ When `add_snapshot_ts=True` and `output_format="json"`, a 19th field is added to
 
 ## Request diagnostics in Loki (`loki_conn_id`)
 
-Optional, off by default. With `loki_conn_id` set, the operator emits one compact diagnostic event per HTTP attempt against the Avito `callsByTime` endpoint — retries and the request repeated after a 401 token refresh each count as an attempt — to a [Loki](https://grafana.com/docs/loki/latest/) instance. An event describes how the attempt went (severity, outcome, timing, HTTP status, the shape of the raw page), the request as it went out, and — for every attempt whose answer was not intelligible — the raw response body, so a past run can be explained afterwards in Grafana. **Read [Content policy](#content-policy) before turning this on: on an anomalous answer the response body travels as it came, and the body is treated as arbitrary sensitive data.**
+Optional, off by default. With `loki_conn_id` set, the operator emits one diagnostic event per HTTP attempt against the Avito `callsByTime` endpoint — retries and the request repeated after a 401 token refresh each count as an attempt — to a [Loki](https://grafana.com/docs/loki/latest/) instance. An event describes how the attempt went (severity, outcome, timing, HTTP status, the shape of the raw page), the request as it went out, and — for every attempt whose answer was not intelligible — the raw response body, so a past run can be explained afterwards in Grafana. **Read [Content policy](#content-policy) before turning this on: on an anomalous answer the response body travels as it came, and the body is treated as arbitrary sensitive data.**
 
 Turning diagnostics on does not change the export: the same files, the same operator return value, the same exceptions with the same types and messages. A Loki outage cannot fail the task — the first push failure logs one WARNING and disables diagnostics for the rest of the run. The one cost is wall-clock: the push is synchronous, with a 2 s connect timeout and a 3 s read timeout, so an unresponsive Loki holds an attempt for about 5 s — once, before diagnostics switch themselves off. The read half bounds the quiet between received bytes rather than the whole exchange, so a Loki answering in a slow dribble can hold an attempt longer than that; only the response status is used, and the body is never downloaded. What diagnostics never absorb is the task being stopped: an `execution_timeout` firing or a SIGTERM arriving while a push is in flight interrupts the task there and then, exactly as it does with diagnostics off. A stop that arrives earlier — during the Avito request itself or the backoff pause — cancels the push instead of being held for it, so the interrupted attempt goes unreported and the task ends as promptly as it would with diagnostics off.
 
@@ -212,10 +212,10 @@ Outside an operator, the same client can be handed to the hook directly: `AvitoH
 
 `request_method`, `request_url`, `request_headers` and `request_body` together are a template of the request, not a literal transcript of the wire. Two things separate them:
 
-- **`Authorization` carries a mask**, `"Bearer eyJhbG…c4f2"` — the `Bearer ` prefix kept, the token reduced to its first six and last four characters, joined by `…`. A token no longer than those ten characters is replaced whole by `***`. The mask is enough to tell one token from another; replaying the request means substituting a live one.
+- **`Authorization` carries a mask**, `"Bearer eyJhbG…c4f2"` — the `Bearer ` prefix kept, the token reduced to its first six and last four characters, joined by `…`. A token shorter than twenty characters — twice what the mask shows — is replaced whole by `***`, so the mask never spells out most of the value. The mask is enough to tell one token from another; replaying the request means substituting a live one.
 - **Only the headers the provider sets are listed.** The ones `requests` adds for the connection — `Accept`, `User-Agent`, `Content-Length`, `Connection` — are not in the event: they do not change what the request means.
 
-`request_headers` and `request_body` are nested objects, so the event is no longer a flat set of scalars. In LogQL, `| json` flattens nesting with an underscore, which is how these fields are queried:
+`request_headers` and `request_body` are nested objects. In LogQL, `| json` flattens nesting with an underscore, which is how these fields are queried:
 
 ```logql
 {service="airflow-provider-avito"} | json | level = "error"
@@ -262,19 +262,21 @@ The quiet half — `empty_shape` with `payload_kind = "dict"` and `calls_count =
 
 ### Raw response body
 
-`response_body` holds the response text, bounded to 32768 characters (`_BODY_LIMIT`). A longer body is cut to that budget and ends with `…[truncated]`. The live bearer token is replaced with `<token>` wherever the answer echoes it back.
+`response_body` holds the response text, bounded to 32768 characters (`_BODY_LIMIT`, fixed in the provider — there is no connection or operator setting for it). A longer body is cut to that budget and ends with `…[truncated]`. The text is read with the charset the server named in `Content-Type` and as UTF-8 when it named none. The live bearer token is replaced with `<token>` wherever the answer echoes it back; an answer that spells the token out in an encoding it never named — UTF-16 read as UTF-8 — is dropped whole instead, so `response_body` is `null` there.
 
 | Situation | `response_body` |
 |---|---|
-| `level = "info"` | `null` — the body is deliberately not read at all |
+| `level = "info"` | `null` — diagnostics deliberately do not read the body |
 | Any other level, with a response whose bytes could be read | The response text, bounded to `_BODY_LIMIT`, token cut out |
 | `network_error` — there is no response | `null` |
-| A response exists but its bytes could not be read or decoded | `null` |
+| A response exists but its bytes could not be read, or spell the token out in an encoding the answer never named | `null` |
 | Diagnostics off (`loki_conn_id` unset) or the task being stopped | `null` — the body is not read and nothing is pushed |
 
-The key is always present; `null` in it is not a promise that the level was `info`.
+The key is always present; `null` in it is not a promise that the level was `info`. Not reading a body saves the decode and the copy the event would carry, not the transfer: `requests` has the whole answer in memory by the time the attempt is classified, and on a non-200 status its first 200 characters go into the exception message either way.
 
 In a healthy run every event is `info`, so no body travels at all. Volume grows on empty and failing runs — and on retries: `retryable_error` with an attempt left is a `warn`, so **every** unsuccessful 429/5xx try ships its body, up to three per page in a 5xx storm.
+
+One event is one Loki line, and Loki refuses a line longer than `limits_config.max_line_size` — 256 KB by default. With every bounded field at its budget and a body of control characters, the widest they get once JSON has escaped them, a line measures about 200 KB, so the default leaves room. An installation that lowered that limit — Grafana Cloud, a tuned self-hosted Loki — answers such a push with a non-204, and that first refusal disables diagnostics for the rest of the run, exactly as any other push failure does. Check `limits_config.max_line_size` on your instance before turning this on.
 
 ### Content policy
 
@@ -283,8 +285,9 @@ The raw response body leaves the process whenever the answer was not intelligibl
 - **A body without recognised records is not a body without PII.** A response can carry phone numbers, `recordUrl` links and secrets inside an `error.details` object while holding no `calls` list at all — and that body ships whole.
 - **Known edge:** an anomalous outcome alongside recognised records — `{"calls": [ …78 records… ], "error": {…}}`, or a `calls` list with mixed elements — ships a body containing buyer phones, virtual numbers and recording URLs.
 - **The token guarantee covers the two channels the provider controls.** The bearer token is masked in `request_headers` and cut out of `response_body`. Fields derived from the server's own answer — `error_message` and `rate_limit_*` — are size-limited but not redacted: if the API writes the token into `error.message`, it lands in the event. That is a deliberate boundary, not an oversight — such a message answers a request made with that same token, which by then has usually been rejected.
-- **The structured fields remain a structure, not a boundary.** `error_code`/`error_message` and `exception_message` stay narrow, queryable summaries, and the rules below still describe exactly what goes into them — but where the body travels alongside, they no longer bound what the event discloses.
-- Unchanged: response headers other than the two `X-RateLimit-*` are not copied, and the text of a network exception — proxy URL with credentials included — never reaches the event.
+- **The structured fields are a structure, not a boundary.** `error_code`/`error_message` and `exception_message` are narrow, queryable summaries, and the rules below describe exactly what goes into them; they describe the failure, they do not bound what the event discloses, because the body travels alongside.
+- **There is no setting that keeps diagnostics on and bodies out.** The level table decides what travels; the only way to stop bodies from leaving is to leave `loki_conn_id` unset, which turns the whole feature off.
+- Response headers other than the two `X-RateLimit-*` are not copied, and the text of a network exception — proxy URL with credentials included — never reaches the event.
 - Retention and access follow Loki: bodies live as long as the instance keeps them, and everyone holding the shared Loki credentials can read them.
 
 How the structured fields are built:

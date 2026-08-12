@@ -78,7 +78,11 @@ one per HTTP attempt. Injected into `AvitoHook` as `loki=`; `None` means the
 diagnostics are off: the event is still assembled and classified along the
 request path, but nothing leaves the process. The two fields that cost something
 to fill — `level` and `response_body` — are filled inside the guard that
-precedes the push, so with `loki=None` the response body is never read.
+precedes the push, so with `loki=None`, and equally once `enabled` has gone
+false, the raw answer is never decoded for an event that has nowhere to go.
+What that saves is the decode and the bounded copy, not the transfer: `requests`
+holds the whole answer in memory before `_make_request` sees it, and the 4xx
+branch reads `resp.text[:200]` for the exception message either way.
 
 Interruptions of the task itself are outside that guard and travel on:
 `KeyboardInterrupt`, `SystemExit`, `AirflowTaskTimeout` and
@@ -114,7 +118,9 @@ anomalous answer that still holds recognised records sends those records too.
 The bearer token is the one secret the event keeps out, and in the two channels
 the provider owns: `_mask_token` reduces it to `Bearer <head>…<tail>` in
 `request_headers`, and `_bounded_body` replaces it with `<token>` wherever the
-answer echoed it. Fields derived from the server's own words — `error_message`
+answer echoed it — dropping the body whole when the answer spells the token out
+in an encoding it never named, where that search cannot reach it. Fields derived
+from the server's own words — `error_message`
 and `rate_limit_*` — are bounded but not redacted: a token the API writes into
 `error.message` reaches the event. That is a deliberate boundary — such a message
 answers a request made with that same token, which by then has usually been
@@ -128,9 +134,9 @@ exception's type. The one free-text field a parse failure fills,
 standard decoder's own literals — plus a position; a message the decoder worded
 any other way becomes `<other decoder message>`, since the pure-Python scanner
 formats some of its messages around a character taken from the document.
-`_summarize_error` and `_decoder_position` remain structured, queryable fields;
-where the body travels beside them, structure is what they provide, not
-confidentiality.
+`_summarize_error` and `_decoder_position` are structured, queryable fields;
+what they provide is structure, not confidentiality — the body travels beside
+them.
 
 ## Error policies
 | Call-site | Policy |
@@ -140,4 +146,5 @@ confidentiality.
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |
 | `_request_calls_page` | raises `AirflowException` on second consecutive 401; other HTTP errors propagate from `_make_request` |
 | `_resolve_account_id` | a connection-read error propagates and aborts the export (never a silent `None`) |
+| Diagnostics helpers in the `finally` guard | `_emit_event` — `_event_level`, `_bounded_body` and the push itself — runs inside one `try`, so a raise from any of them drops the event with one DEBUG line naming the type — no WARNING, and the circuit breaker stays closed, unlike a push failure. The exception in flight is untouched |
 | `LokiClient.push` | catch-all → one WARNING, then permanently disabled. Diagnostics observe control flow, never steer it: every exception leaving `_make_request` keeps its type, message and `__cause__`, and a push failure changes neither. The one observable cost is wall-clock — the push is synchronous with a 2 s connect and 3 s read timeout, so an unresponsive Loki holds a single attempt for ~5 s before the circuit breaker fires; the read half bounds the quiet between bytes rather than the whole exchange, so a dribbling answer can hold it longer |
