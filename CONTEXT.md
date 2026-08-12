@@ -57,6 +57,17 @@ that did not both carry `true` in the second event.
 
 `get_calls` delegates all auth concerns here; its loop is pure pagination.
 
+Only the start of the period reaches the API: the request body carries
+`dateTimeFrom`, and `date_to` is `get_calls`'s own — it keeps a record when the
+record's date falls in the range and breaks out early once a page holds nothing
+but records past the end. So the event's `calls_count` is the size of the page
+the API returned, upstream of that narrowing, and a run that collects nothing
+while `calls_count > 0` is the period being empty while later days are not. The
+count of records the export kept exists only in the task log: an event describes
+one HTTP attempt, and the narrowing spans all of them. This is also why `warn`
+at `offset = 0` means the API answered with an empty page rather than "the
+export came out empty".
+
 ### `CALL_FIELDS: tuple[str, ...]`
 Module-level constant in `hooks/avito.py`. Canonical ordered tuple of the 18
 call-record field names (`account_id` first). Single source of truth shared across:

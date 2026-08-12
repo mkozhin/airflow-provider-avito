@@ -198,7 +198,7 @@ Outside an operator, the same client can be handed to the hook directly: `AvitoH
 | `request_body` | Copy of the JSON body sent: `dateTimeFrom`, `limit`, `offset` |
 | `duration_ms` | Wall-clock duration of the HTTP attempt |
 | `http_status` | Response status, `null` when the request never got one |
-| `calls_count` | Number of entries in the raw page, `null` when no `calls` list was recognised |
+| `calls_count` | Number of entries in the raw page as the API returned it, before the export narrows them to the period, `null` when no `calls` list was recognised |
 | `calls_shape_ok` | Whether the page held a `calls` list of dicts |
 | `payload_kind` | Which shape the body turned out to have: `dict` (the export reads a page out of it), `calls_non_list` (`calls` holds a non-empty value that is not a list), `result_non_dict` (`result` holds something other than a dict), `non_dict` (the body itself is not a dict) |
 | `error_code`, `error_message` | `code` and truncated `message` from the API's `error` object |
@@ -207,6 +207,8 @@ Outside an operator, the same client can be handed to the hook directly: `AvitoH
 | `response_body` | Raw response text, bounded and with the live token cut out — see [Raw response body](#raw-response-body) below |
 
 `calls_count`, `calls_shape_ok` and `payload_kind` all stay `null` for any attempt that never produced a parsed HTTP-200 body.
+
+The request bounds only the start of the period: the body carries `dateTimeFrom`, and the end of it is applied by the export itself, which keeps a record only when its date falls in the requested range and stops as soon as a page holds nothing but records past it. So `calls_count` counts what the API answered with, not what reached the file, and a run that collected nothing while `calls_count > 0` is the ordinary shape of "the period is empty, later days are not". How many records the export kept is in the task log, not in the event: an event describes one HTTP attempt, and the export narrows across all of them.
 
 #### The request as it went out
 
@@ -257,6 +259,8 @@ The quiet half — `empty_shape` with `payload_kind = "dict"` and `calls_count =
 `level` answers "is the answer intelligible, and is there still hope", not "did the task fail". Hence `empty_shape` is an `error` at **any** `offset`, including the quiet half where the task ends green: a body with no `calls` list in it is exactly "something unintelligible arrived".
 
 `offset` splits `info` from `warn` only for a **valid** empty page (`success` with `calls_count = 0`): on the first page that means the period holds no calls at all, further on it is how pagination ends. `after_token_refresh` splits the two 401s: the first is a token expiring, the second means access did not come back.
+
+`warn` at `offset = 0` is therefore narrower than "the export came out empty": it fires when the API itself had nothing to give, while an answer holding only records past the end of the period is `info`. An alert on an empty export belongs on the number of records a run collected.
 
 **This table is also the body export policy.** The same `level` decides both the severity shown in Grafana and whether the raw body leaves the process (see below). Moving a row here changes what content is shipped, not just how alerts are coloured.
 
