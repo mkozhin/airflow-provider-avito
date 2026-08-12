@@ -16,6 +16,7 @@ from airflow_provider_avito.hooks.avito import (
     CALL_FIELDS,
     _BODY_LIMIT,
     _OUTCOME_UNKNOWN,
+    _PAGE_LIMIT,
     _TOKEN_HEAD,
     _TOKEN_REDACTED,
     _TOKEN_TAIL,
@@ -3140,6 +3141,110 @@ class TestSummarizeCallsTracksGetCalls:
             # `calls_count` is None where no list was recognised — get_calls reads
             # such a body as an empty page.
             assert (event["calls_count"] or 0) == len(collected)
+
+
+# ---------------------------------------------------------------------------
+# Test a whole run: the events an export leaves behind from first page to last
+# ---------------------------------------------------------------------------
+
+
+def _page(count: int, start_time: str = "2026-06-09T10:00:00+03:00") -> dict:
+    """A page of *count* records in the wrapped shape the API answers with."""
+    return {
+        "result": {"calls": [_sample_call(i, start_time=start_time) for i in range(count)]}
+    }
+
+
+def _run_get_calls(responses: list) -> tuple[AvitoHook, list[dict]]:
+    """Run a whole export against *responses* and return the hook and its records.
+
+    Patches ``requests.post`` rather than ``_make_request``, so the run goes
+    through the instrumented request and produces the events these tests are
+    about.  ``time.sleep`` is patched because the endpoint's one-minute spacing
+    between pages is real time.
+    """
+    hook = _make_hook_with_loki(login="acct")
+    hook._token = _JWT_TOKEN
+    hook._get_credentials = MagicMock(return_value=("cid", "csec"))
+
+    with patch("requests.post", side_effect=responses):
+        with patch("time.sleep"):
+            return hook, hook.get_calls("2026-06-09", "2026-06-09")
+
+
+class TestAWholeRunThroughGetCalls:
+    """What an export leaves in Loki over a run, not what one attempt reports."""
+
+    def test_a_routine_run_reports_intelligible_answers_and_no_bodies(self):
+        """A full page, a short one and the terminator: three answers that are understood."""
+        responses = [
+            _mock_response(200, _page(_PAGE_LIMIT)),
+            _mock_response(200, _page(3, start_time="2026-06-09T11:00:00+03:00")),
+            _mock_response(200, {"result": {"calls": []}}),
+        ]
+
+        hook, collected = _run_get_calls(responses)
+
+        assert len(collected) == _PAGE_LIMIT + 3
+        events = _events(hook)
+        assert [e["outcome"] for e in events] == ["success"] * 3
+        assert [e["level"] for e in events] == ["info"] * 3
+        assert [e["offset"] for e in events] == [0, _PAGE_LIMIT, 2 * _PAGE_LIMIT]
+        assert all(e["response_body"] is None for e in events)
+        # The request is readable off each event: method, address and the page it asked for.
+        assert {e["request_method"] for e in events} == {"POST"}
+        assert {e["request_url"] for e in events} == {
+            "https://api.avito.ru/cpa/v2/callsByTime"
+        }
+        assert [e["request_body"]["offset"] for e in events] == [
+            0,
+            _PAGE_LIMIT,
+            2 * _PAGE_LIMIT,
+        ]
+        assert {e["request_body"]["dateTimeFrom"] for e in events} == {_DT_FROM}
+        for event in events:
+            assert event["request_headers"]["Authorization"] == _MASKED_JWT
+            assert _JWT_TOKEN not in json.dumps(event)
+
+    def test_a_run_that_stops_on_records_past_the_period_reports_the_same(self):
+        """Early-stop: the second page is entirely past ``date_to``, so the run ends there."""
+        responses = [
+            _mock_response(200, _page(_PAGE_LIMIT)),
+            _mock_response(200, _page(4, start_time="2026-06-10T09:00:00+03:00")),
+        ]
+
+        hook, collected = _run_get_calls(responses)
+
+        assert len(collected) == _PAGE_LIMIT
+        events = _events(hook)
+        assert len(events) == 2
+        assert [e["outcome"] for e in events] == ["success", "success"]
+        assert [e["level"] for e in events] == ["info", "info"]
+        assert all(e["response_body"] is None for e in events)
+        for event in events:
+            assert event["request_headers"]["Authorization"] == _MASKED_JWT
+            assert _JWT_TOKEN not in json.dumps(event)
+
+    def test_pagination_cut_short_is_an_error_carrying_the_body_that_cut_it(self):
+        """The quiet failure: the export returns what it has and the event says why."""
+        responses = [
+            _mock_response(200, _page(_PAGE_LIMIT)),
+            _mock_response(200, _marked({"result": {}})),
+        ]
+
+        hook, collected = _run_get_calls(responses)
+
+        # The run keeps the records it did read, exactly as it always has.
+        assert len(collected) == _PAGE_LIMIT
+        first, cut_short = _events(hook)
+        assert (first["outcome"], first["level"]) == ("success", "info")
+        assert cut_short["outcome"] == "empty_shape"
+        assert cut_short["level"] == "error"
+        assert cut_short["offset"] == _PAGE_LIMIT
+        assert _BODY_MARK in cut_short["response_body"]
+        # The body travels, the token still does not.
+        assert _JWT_TOKEN not in cut_short["response_body"]
+        assert cut_short["request_headers"]["Authorization"] == _MASKED_JWT
 
 
 # ---------------------------------------------------------------------------
