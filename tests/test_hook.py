@@ -2078,10 +2078,21 @@ class TestMakeRequestEventOutcomes:
 
 
 class TestMakeRequestEventPrivacy:
+    #: Values a call record and an error body carry: a phone, a secret and a
+    #: recording URL, each distinctive enough to be found wherever it travelled.
     _MARKERS = ("+79001234567", "SEKRET", "https://example.com/record/1")
 
-    def _assert_clean(self, event: dict) -> None:
-        rendered = json.dumps(event, ensure_ascii=False, default=str)
+    def _assert_clean(self, value: object) -> None:
+        """Assert that no marker occurs in *value* — one field or a whole event.
+
+        The guarantee is stated per channel, so the assertion is made on the
+        channel it covers: ``request_headers`` and ``response_body`` are the two
+        the provider edits, and a summary field such as ``error_message`` is
+        built from a vocabulary of this module's own. A whole event is passed
+        where the level keeps the raw body out of it altogether, and there the
+        claim holds for every field at once.
+        """
+        rendered = json.dumps(value, ensure_ascii=False, default=str)
         for marker in self._MARKERS:
             assert marker not in rendered
 
@@ -2141,17 +2152,46 @@ class TestMakeRequestEventPrivacy:
         event = _only_event(hook)
         for marker in self._MARKERS:
             assert marker in event["response_body"]
-            assert marker not in event["error_message"]
+        self._assert_clean(event["error_message"])
         assert event["error_message"] == "request failed"
 
-    def test_response_body_of_a_failed_status_never_reaches_the_event(self):
+    def test_a_failed_status_travels_with_its_body_and_summarizes_no_exception(self):
+        """HTTP 400: the answer itself is the point, and it arrives whole.
+
+        ``exception_message`` stays empty — the text of the raised
+        ``AirflowException`` embeds a slice of the same body and is left to
+        ``exception_type`` alone, so the body reaches the event through one
+        field and one only.
+        """
         hook = _make_hook_with_loki()
+        body = "+79001234567 SEKRET https://example.com/record/1"
         resp = _mock_response(400)
-        resp.text = "+79001234567 SEKRET https://example.com/record/1"
+        resp.text = body
+        resp.content = body.encode()
         with patch("requests.post", return_value=resp):
             with pytest.raises(AirflowException):
                 hook._make_request("tok", 0, _DT_FROM)
-        self._assert_clean(_only_event(hook))
+        event = _only_event(hook)
+        assert event["response_body"] == body
+        assert event["exception_message"] is None
+        assert event["exception_type"] == "AirflowException"
+        self._assert_clean(event["request_headers"])
+
+    def test_a_page_of_records_leaves_no_marker_anywhere_in_the_event(self):
+        """The boundary of the new policy: at ``info`` the whole event is clean.
+
+        Records carry phones and recording URLs, and this is the one level at
+        which the body is never read — so the guarantee here is about the event
+        entire, not about a single channel of it.
+        """
+        hook = _make_hook_with_loki()
+        resp = _mock_response(200, {"calls": [_sample_call(), _sample_call(2)]})
+        with patch("requests.post", return_value=resp):
+            hook._make_request("tok", 0, _DT_FROM)
+        event = _only_event(hook)
+        assert event["level"] == "info"
+        assert event["response_body"] is None
+        self._assert_clean(event)
 
     def test_a_decoder_message_quoting_the_body_stays_out_of_exception_message(
         self, monkeypatch

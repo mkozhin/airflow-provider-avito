@@ -605,13 +605,14 @@ _TOKEN_TAIL = 4
 имя теста — такое же утверждение о системе, как комментарий, и не должно
 отрицать собственные ассерты.
 
-- [ ] `test_error_details_and_body_never_reach_the_event` (стр. 1711) → новое имя: ассерт меняется на «`response_body` содержит тело с маркерами, а структурированное `error_message` их не содержит»
-- [ ] `test_response_body_of_a_failed_status_never_reaches_the_event` (стр. 1729) → новое имя: то же для HTTP 400 — тело присутствует, `exception_message` остаётся `None`
-- [ ] `test_a_decoder_message_quoting_the_body_never_reaches_the_event` (стр. 1738) → новое имя: документ уходит в `response_body`; сохранить проверку, что **`exception_message`** не содержит символа из тела (`"ю"`) — именно это утверждение защищает `_DECODER_MESSAGES`
-- [ ] `test_proxy_credentials_from_a_network_error_never_reach_the_event` (стр. 1701) оставить **без изменений** и убедиться, что проходит
-- [ ] переписать `_MARKERS`/`_assert_clean` под покомпонентную проверку: применять их к конкретным полям (`request_headers`, `response_body`), а не ко всему сериализованному событию — иначе они противоречат объявленным границам гарантии
-- [ ] написать **privacy-тест на границу**: успешный ответ с записями, содержащими маркеры → ни один маркер не встречается в `json.dumps(event)` (тела нет, потому что `level == "info"`)
-- [ ] запустить тесты — должны проходить перед задачей 9
+- [x] `test_error_details_and_body_never_reach_the_event` (стр. 1711) → новое имя: ассерт меняется на «`response_body` содержит тело с маркерами, а структурированное `error_message` их не содержит» — переписан ещё в Task 7a как `test_the_body_travels_while_the_summary_stays_a_summary`, здесь проверка `error_message` переведена на `_assert_clean`
+- [x] `test_response_body_of_a_failed_status_never_reaches_the_event` (стр. 1729) → новое имя: то же для HTTP 400 — тело присутствует, `exception_message` остаётся `None` (`test_a_failed_status_travels_with_its_body_and_summarizes_no_exception`)
+- [x] `test_a_decoder_message_quoting_the_body_never_reaches_the_event` (стр. 1738) → новое имя: документ уходит в `response_body`; сохранить проверку, что **`exception_message`** не содержит символа из тела (`"ю"`) — именно это утверждение защищает `_DECODER_MESSAGES` — переписан в Task 7a как `test_a_decoder_message_quoting_the_body_stays_out_of_exception_message`
+- [x] `test_proxy_credentials_from_a_network_error_never_reach_the_event` (стр. 1701) оставить **без изменений** и убедиться, что проходит
+- [x] переписать `_MARKERS`/`_assert_clean` под покомпонентную проверку: применять их к конкретным полям (`request_headers`, `response_body`), а не ко всему сериализованному событию — иначе они противоречат объявленным границам гарантии
+- [x] написать **privacy-тест на границу**: успешный ответ с записями, содержащими маркеры → ни один маркер не встречается в `json.dumps(event)` (тела нет, потому что `level == "info"`)
+- [x] запустить тесты — должны проходить перед задачей 9
+- ➕ `_assert_clean` принимает любое значение (поле или событие целиком): по каналам она применяется к `request_headers`/`response_body`/`error_message`, а к событию целиком — только на уровне `info`, где тело не читается
 
 ### Task 9: Сквозная проверка инвариантов и размера
 
