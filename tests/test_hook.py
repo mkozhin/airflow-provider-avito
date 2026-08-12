@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, create_autospec, patch
@@ -2774,6 +2775,149 @@ class TestResponseBodyContract:
         assert {e["level"] for e in events} == {"info", "warn", "error"}
 
 
+class _BytelessResponse:
+    """An answer whose status and text are there, but whose bytes cannot be read.
+
+    Stands for a connection that dies between the headers and the body: the
+    event is still built and still travels, and the body it could not get is
+    reported as the absence of a value.
+    """
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        self.headers: dict = {}
+        self.encoding = "utf-8"
+        self.text = "{}"
+
+    def json(self) -> dict:
+        return {}
+
+    @property
+    def content(self) -> bytes:
+        raise requests.ConnectionError("connection reset")
+
+
+#: The contract read as pairs: for every outcome an attempt can end in, the
+#: level it carries and whether the raw answer travels with it.  Columns are
+#: offset, the request's place in the auth cycle, the answers, which event of
+#: the run to read, then the expected outcome, level and body.
+_LEVEL_AND_BODY = [
+    (
+        "page_with_records",
+        0, False, lambda: [_mock_response(200, {"calls": [_sample_call()]})], 0,
+        "success", "info", False,
+    ),
+    (
+        "pagination_terminator",
+        1000, False, lambda: [_mock_response(200, {"calls": []})], 0,
+        "success", "info", False,
+    ),
+    (
+        "empty_first_page",
+        0, False, lambda: [_mock_response(200, _marked({"calls": []}))], 0,
+        "success", "warn", True,
+    ),
+    (
+        "auth_error_before_the_refresh",
+        0, False, lambda: [_mock_response(401, _marked({}))], 0,
+        "auth_error", "warn", True,
+    ),
+    (
+        "auth_error_after_the_refresh",
+        0, True, lambda: [_mock_response(401, _marked({}))], 0,
+        "auth_error", "error", True,
+    ),
+    (
+        "empty_shape_on_the_first_page",
+        0, False, lambda: [_mock_response(200, _marked({}))], 0,
+        "empty_shape", "error", True,
+    ),
+    (
+        "empty_shape_past_the_first_page",
+        1000, False, lambda: [_mock_response(200, _marked({}))], 0,
+        "empty_shape", "error", True,
+    ),
+    (
+        "api_error",
+        0, False,
+        lambda: [
+            _mock_response(200, _marked({"calls": [], "error": {"code": 1, "message": "no"}}))
+        ],
+        0, "api_error", "error", True,
+    ),
+    (
+        "invalid_json",
+        0, False, lambda: [_undecodable_response()], 0,
+        "invalid_json", "error", True,
+    ),
+    (
+        "http_error",
+        0, False, lambda: [_mock_response(400, _marked({}))], 0,
+        "http_error", "error", True,
+    ),
+    (
+        "retryable_with_attempts_left",
+        0, False,
+        lambda: [
+            _mock_response(503, _marked({})),
+            _mock_response(200, {"calls": [_sample_call()]}),
+        ],
+        0, "retryable_error", "warn", True,
+    ),
+    (
+        "retryable_exhausted",
+        0, False, lambda: [_mock_response(503, _marked({})) for _ in range(4)], -1,
+        "retryable_error", "error", True,
+    ),
+    (
+        "unexpected_error",
+        0, False, lambda: [_mock_response(200, ["a", _BODY_MARK])], 0,
+        "unexpected_error", "error", True,
+    ),
+    (
+        "network_error",
+        0, False, lambda: [requests.ConnectTimeout("timed out")], 0,
+        "network_error", "error", False,
+    ),
+    (
+        "an_answer_whose_bytes_are_gone",
+        0, False, lambda: [_BytelessResponse(400)], 0,
+        "http_error", "error", False,
+    ),
+]
+
+
+class TestLevelAndBodyAgreeOnEveryOutcome:
+    """The contract table read end to end: every outcome, its level and its body.
+
+    The cases are asserted one by one elsewhere; here they stand together, so a
+    new outcome or a moved row shows up as a gap in the pair rather than as a
+    test nobody wrote.
+    """
+
+    @pytest.mark.parametrize(
+        "offset, after_refresh, answers, index, outcome, level, body_travels",
+        [row[1:] for row in _LEVEL_AND_BODY],
+        ids=[row[0] for row in _LEVEL_AND_BODY],
+    )
+    def test_the_level_decides_whether_the_answer_travels(
+        self, offset, after_refresh, answers, index, outcome, level, body_travels
+    ):
+        hook = _make_hook_with_loki()
+
+        with patch("requests.post", side_effect=answers()):
+            with patch("time.sleep"):
+                with suppress(Exception):
+                    hook._make_request("tok", offset, _DT_FROM, after_refresh=after_refresh)
+
+        event = _events(hook)[index]
+        assert (event["outcome"], event["level"]) == (outcome, level)
+        if body_travels:
+            assert _BODY_MARK in event["response_body"]
+        else:
+            assert event["response_body"] is None
+
+
 class TestABrokenHelperOnlyCostsTheEvent:
     """A defect in the diagnostics helpers drops the event and nothing else."""
 
@@ -2830,8 +2974,14 @@ class TestABrokenHelperOnlyCostsTheEvent:
 # ---------------------------------------------------------------------------
 
 
-def _fingerprint(loki: object, body: object, invalid_json: bool = False) -> tuple:
-    """Run get_calls against a single response and describe the observable result.
+def _fingerprint(loki: object, answers: Callable[[], list]) -> tuple:
+    """Run get_calls against a sequence of answers and describe what a caller sees.
+
+    ``answers`` builds the sequence afresh on every call: a response is consumed
+    by the run that reads it, and the same scenario is replayed once per Loki
+    configuration.  ``_fetch_token`` answers from memory, so a token refresh
+    takes no answer out of that sequence, and ``time.sleep`` is patched, so a
+    backoff between attempts costs the test nothing.
 
     Returns either the returned records or the escaping exception's type, text
     and cause type — everything a caller (or an alert) can observe.
@@ -2840,15 +2990,19 @@ def _fingerprint(loki: object, body: object, invalid_json: bool = False) -> tupl
     hook._loki = loki
     hook._token = "tok"
     hook._get_credentials = MagicMock(return_value=("cid", "csec"))
-    resp = _mock_response(200, body)
-    if invalid_json:
-        resp.json.side_effect = json.JSONDecodeError("Expecting value", "", 0)
+    hook._fetch_token = MagicMock(return_value="fresh-token")
 
-    with patch("requests.post", return_value=resp):
-        try:
-            return ("returned", hook.get_calls("2026-06-09", "2026-06-09"))
-        except BaseException as exc:  # the escaping exception is the subject
-            return ("raised", type(exc), str(exc), type(exc.__cause__))
+    with patch("requests.post", side_effect=answers()):
+        with patch("time.sleep"):
+            try:
+                return ("returned", hook.get_calls("2026-06-09", "2026-06-09"))
+            except BaseException as exc:  # the escaping exception is the subject
+                return ("raised", type(exc), str(exc), type(exc.__cause__))
+
+
+def _one_page(body: object) -> Callable[[], list]:
+    """A scenario of a single HTTP-200 answer carrying *body*."""
+    return lambda: [_mock_response(200, body)]
 
 
 _BASELINE_BODIES = [
@@ -2865,33 +3019,63 @@ _BASELINE_BODIES = [
     ("non_dict_body", ["a", "b"]),
 ]
 
+#: Scenarios whose event is built with an exception already in flight and whose
+#: body the level table sends to Loki, paired with the number of attempts each
+#: one makes.  These are the paths the body read runs on; the two scenarios with
+#: an answer of their own about the escaping exception have their own tests.
+_FAILING_SCENARIOS = [
+    ("http_error", lambda: [_mock_response(400, {"error": "bad request"})], 1),
+    ("network_error", lambda: [requests.ConnectTimeout("timed out")], 1),
+    ("retryable_exhausted", lambda: [_mock_response(503, {"e": 1}) for _ in range(4)], 4),
+]
+
 
 class TestBehaviourInvariant:
+    def _assert_same_across_configurations(self, answers, attempts: int) -> tuple:
+        disabled = _fingerprint(None, answers)
+        working = _loki_mock()
+        broken = _loki_mock()
+        broken.push.side_effect = Exception("loki down")
+
+        assert _fingerprint(working, answers) == disabled
+        assert _fingerprint(broken, answers) == disabled
+        assert working.push.call_count == attempts
+        assert broken.push.call_count == attempts
+        return disabled
+
     @pytest.mark.parametrize(
         "body", [b for _, b in _BASELINE_BODIES], ids=[i for i, _ in _BASELINE_BODIES]
     )
     def test_outcome_is_identical_across_loki_configurations(self, body):
-        disabled = _fingerprint(None, body)
-        working = _loki_mock()
-        with_loki = _fingerprint(working, body)
-        broken = _loki_mock()
-        broken.push.side_effect = Exception("loki down")
-        with_broken_loki = _fingerprint(broken, body)
+        self._assert_same_across_configurations(_one_page(body), attempts=1)
 
-        assert with_loki == disabled
-        assert with_broken_loki == disabled
-        assert working.push.call_count == 1
-        assert broken.push.call_count == 1
+    @pytest.mark.parametrize(
+        "answers, attempts",
+        [(a, n) for _, a, n in _FAILING_SCENARIOS],
+        ids=[i for i, _, _ in _FAILING_SCENARIOS],
+    )
+    def test_a_failing_request_ends_the_same_way_whatever_loki_does(self, answers, attempts):
+        """The paths that read the raw body: the read is invisible to the caller."""
+        fingerprint = self._assert_same_across_configurations(answers, attempts)
 
-    def test_invalid_json_outcome_is_identical_across_loki_configurations(self):
-        disabled = _fingerprint(None, {}, invalid_json=True)
-        broken = _loki_mock()
-        broken.push.side_effect = Exception("loki down")
+        assert fingerprint[0] == "raised"
 
-        assert _fingerprint(_loki_mock(), {}, invalid_json=True) == disabled
-        assert _fingerprint(broken, {}, invalid_json=True) == disabled
-        assert disabled[0] == "raised"
-        assert disabled[1] is json.JSONDecodeError
+    def test_invalid_json_reaches_the_caller_as_the_decoder_raised_it(self):
+        fingerprint = self._assert_same_across_configurations(
+            lambda: [_undecodable_response()], attempts=1
+        )
+
+        assert fingerprint[0] == "raised"
+        assert fingerprint[1] is json.JSONDecodeError
+
+    def test_a_second_401_reaches_the_caller_with_its_cause(self):
+        fingerprint = self._assert_same_across_configurations(
+            lambda: [_mock_response(401), _mock_response(401)], attempts=2
+        )
+
+        assert fingerprint[1] is AirflowException
+        assert fingerprint[2] == "Avito API returned 401 after token refresh"
+        assert fingerprint[3] is _AvitoAuthError
 
 
 _UNWRAP_BODIES = [

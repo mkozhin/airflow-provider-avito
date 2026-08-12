@@ -10,6 +10,12 @@ import requests
 from airflow.exceptions import AirflowTaskTerminated, AirflowTaskTimeout
 from airflow.models import Connection
 
+from airflow_provider_avito.hooks.avito import (
+    _BODY_LIMIT,
+    _HEADER_LIMIT,
+    _TEXT_LIMIT,
+    _new_event,
+)
 from airflow_provider_avito.hooks.loki import LokiClient, _build_target, _TargetError
 
 # ---------------------------------------------------------------------------
@@ -456,6 +462,103 @@ class TestFailureHandling:
 
         mock_post.assert_not_called()
         assert len(_warnings(caplog)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Size of the line a full diagnostic event turns into
+# ---------------------------------------------------------------------------
+
+
+#: Loki's default ceiling for one log line (`limits_config.max_line_size`), in
+#: bytes.  An installation may set its own; see the plan's Post-Completion note.
+_MAX_LINE_BYTES = 256 * 1024
+
+
+def _pushed_line(mock_post: MagicMock) -> str:
+    """Return the log line the client sent, exactly as it went over the wire."""
+    payload = mock_post.call_args.kwargs["json"]
+    return payload["streams"][0]["values"][0][1]
+
+
+def _full_event(response_body: str) -> dict:
+    """The largest event `_make_request` can build, answered by *response_body*.
+
+    Every bounded field sits at its budget and every optional one is filled, so
+    the measurement covers the event a bad day produces rather than a typical
+    one.
+    """
+    event = _new_event(
+        offset=249000,
+        datetime_from="2026-08-01T00:00:00+03:00",
+        attempt=4,
+        max_attempts=4,
+        after_refresh=True,
+        account_id="ак" * 32,
+        url="https://api.avito.ru/cpa/v2/callsByTime",
+    )
+    event.update(
+        outcome="unexpected_error",
+        level="error",
+        request_headers={
+            "Authorization": "Bearer eyJhbG…c4f2",
+            "X-Source": "airflow-provider-avito",
+            "Content-Type": "application/json",
+        },
+        request_body={
+            "dateTimeFrom": "2026-08-01T00:00:00+03:00",
+            "limit": 1000,
+            "offset": 249000,
+        },
+        http_status=500,
+        duration_ms=61234,
+        calls_count=1000,
+        calls_shape_ok=False,
+        payload_kind="dict",
+        error_code=1002,
+        error_message="ю" * _TEXT_LIMIT,
+        exception_type="AirflowException",
+        exception_message="ю" * _TEXT_LIMIT,
+        rate_limit_limit="9" * _HEADER_LIMIT,
+        rate_limit_remaining="0" * _HEADER_LIMIT,
+        response_body=response_body,
+    )
+    return event
+
+
+class TestPushedLineFitsTheLokiLimit:
+    """A full event has to fit the line Loki accepts, or the run loses diagnostics.
+
+    The first refusal disables the client for the rest of the task, so one
+    oversized answer would silence every event after it.  Measured on the line
+    the client really sent, in bytes: the limit counts bytes, and the escaping
+    that inflates them happens inside the push.
+    """
+
+    @pytest.mark.parametrize(
+        "filler",
+        ["\x00", "\U0001f600", '"', "\\", "ю", "x"],
+        ids=["control", "emoji", "quote", "backslash", "cyrillic", "ascii"],
+    )
+    def test_a_worst_case_body_stays_within_the_line_limit(self, filler):
+        body = filler * _BODY_LIMIT
+        client = LokiClient(
+            conn_id="loki_test",
+            context={
+                "dag_id": "osnova_prices_avito",
+                "task_id": "cabinet_all.collect",
+                "dag_run_id": "scheduled__2026-08-01T00:00:00+00:00",
+                "try_number": 3,
+                "map_index": 12,
+            },
+        )
+
+        with patch("airflow.hooks.base.BaseHook.get_connection", return_value=_conn()):
+            with patch("requests.post", return_value=_mock_response(204)) as mock_post:
+                client.push(_full_event(body))
+
+        line = _pushed_line(mock_post)
+        assert json.loads(line)["response_body"] == body
+        assert len(line.encode("utf-8")) <= _MAX_LINE_BYTES
 
 
 # ---------------------------------------------------------------------------
