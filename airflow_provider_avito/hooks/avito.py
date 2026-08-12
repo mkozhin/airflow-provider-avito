@@ -790,9 +790,10 @@ class AvitoHook(BaseHook):
         raises AirflowException.
 
         ``after_refresh`` tells the event which call of the auth cycle this is:
-        the caller sets it on the retry that follows a token refresh, so the two
-        calls stay apart in Loki even though both report ``attempt = 1``.  It
-        describes the call, not its result, and never touches control flow.
+        the caller sets it on the retry that follows a token refresh.  Each call
+        keeps its own retry count and a 401 can land on any attempt of either,
+        so this flag is what keeps the two apart in Loki.  It describes the
+        call, not its result, and never touches control flow.
 
         Every attempt emits exactly one diagnostic event to ``self._loki`` when
         a client is configured. The event carries how the attempt went, the

@@ -190,7 +190,7 @@ Outside an operator, the same client can be handed to the hook directly: `AvitoH
 | `level` | Severity of the attempt: `info`, `warn` or `error` — see [Severity](#severity-level) below |
 | `account_id` | The cabinet whose calls are being collected, as stamped onto output records |
 | `offset`, `date_time_from` | Request parameters of the paginated page |
-| `attempt`, `max_attempts` | Retry counters for one page request: `attempt` counts from 1 up to `max_attempts` as 429/5xx responses are retried. The request repeated after a 401 token refresh starts its own count, so a refresh shows up as two events with `attempt = 1`, told apart by `after_token_refresh` |
+| `attempt`, `max_attempts` | Retry counters for one page request: `attempt` counts from 1 up to `max_attempts` as 429/5xx responses are retried. The request repeated after a 401 token refresh starts its own count, and a 401 can arrive on any attempt of either call, so `after_token_refresh` — not the counter — is what tells the two apart |
 | `after_token_refresh` | `true` on the request repeated after a 401 token refresh, `false` on the first try of the page. It answers "which of the two calls is this", not "how did it end": both a refresh that worked and one that did not carry `true` on the second event |
 | `sent_at` | UTC ISO 8601 timestamp taken just before the request is sent |
 | `request_method`, `request_url` | `"POST"` and the `callsByTime` endpoint |

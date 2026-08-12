@@ -49,9 +49,10 @@ Private method that owns the full **auth-lifecycle** for one callsByTime page:
 - On HTTP 401 (`_AvitoAuthError`): resets `self._token`, fetches a fresh token,
   retries exactly once with `after_refresh=True`. Second 401 → `AirflowException`.
 
-`after_refresh` is the one thing the auth cycle tells the diagnostic event: both
-calls report `attempt = 1`, so the flag is what keeps them apart in Loki and what
-makes the second 401 an `error` while the first stays a `warn`. It describes
+`after_refresh` is the one thing the auth cycle tells the diagnostic event: each
+call keeps its own retry count and a 401 can land on any attempt of either, so
+the flag is what keeps them apart in Loki and what makes the second 401 an
+`error` while the first stays a `warn`. It describes
 which of the two calls this is, not how it ended — a refresh that worked and one
 that did not both carry `true` in the second event.
 
