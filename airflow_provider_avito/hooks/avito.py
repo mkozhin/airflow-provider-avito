@@ -386,22 +386,29 @@ def _new_event(
     attempt: int,
     max_attempts: int,
     account_id: str | None,
+    url: str,
 ) -> dict:
     """Return a diagnostic event with every field of the schema present.
 
-    The full field list of schema version 1 lives here: fields the attempt has
+    The full field list of schema version 2 lives here: fields the attempt has
     yet to determine start as ``None``, so the key set of a pushed event is the
     same whatever happens to the request.
     """
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "outcome": _OUTCOME_UNKNOWN,
+        "level": None,
         "offset": offset,
         "date_time_from": datetime_from,
         "attempt": attempt,
         "max_attempts": max_attempts,
+        "after_token_refresh": False,
         "account_id": account_id,
         "sent_at": datetime.now(timezone.utc).isoformat(),
+        "request_method": "POST",
+        "request_url": url,
+        "request_headers": None,
+        "request_body": None,
         "http_status": None,
         "duration_ms": None,
         "calls_count": None,
@@ -413,6 +420,7 @@ def _new_event(
         "exception_message": None,
         "rate_limit_limit": None,
         "rate_limit_remaining": None,
+        "response_body": None,
     }
 
 
@@ -666,6 +674,7 @@ class AvitoHook(BaseHook):
                 attempt=attempt + 1,
                 max_attempts=max_attempts,
                 account_id=self._resolved_account_id,
+                url=url,
             )
             started = time.monotonic()
             retry_delay: float | None = None  # set only for a non-final retryable response

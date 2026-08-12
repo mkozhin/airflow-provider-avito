@@ -526,12 +526,12 @@ _TOKEN_TAIL = 4
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] расширить `_new_event(...)`: `schema_version = 2` и семь новых ключей — `level`, `after_token_refresh`, `request_method`, `request_url`, `request_headers`, `request_body`, `response_body`. Заполнять пока только то, что известно на этом шаге (`request_method`, `request_url`); остальные — `None`/`False`
-- [ ] обновить docstring `_new_event`: он объявляет себя «full field list of schema version 1» — переписать под текущую версию, позитивно
-- [ ] обновить **оба** места с `schema_version` в тестах (`tests/test_hook.py:1351` и набор ключей на 1364) — версия 2, 26 ключей
-- [ ] переименовать `test_event_carries_the_full_schema_v1_key_set` и поправить его docstring: `v1` сидит и в имени метода, а имя теста — такое же утверждение о системе, как и комментарий
-- [ ] написать тест: каждый ключ схемы присутствует в событии при любом исходе (успех, ошибка API, сетевая ошибка) — набор не зависит от того, что случилось
-- [ ] запустить тесты — должны проходить перед задачей 5
+- [x] расширить `_new_event(...)`: `schema_version = 2` и семь новых ключей — `level`, `after_token_refresh`, `request_method`, `request_url`, `request_headers`, `request_body`, `response_body`. Заполнять пока только то, что известно на этом шаге (`request_method`, `request_url`); остальные — `None`/`False`
+- [x] обновить docstring `_new_event`: он объявляет себя «full field list of schema version 1» — переписать под текущую версию, позитивно
+- [x] обновить **оба** места с `schema_version` в тестах (`tests/test_hook.py:1351` и набор ключей на 1364) — версия 2, 26 ключей
+- [x] переименовать `test_event_carries_the_full_schema_v1_key_set` и поправить его docstring: `v1` сидит и в имени метода, а имя теста — такое же утверждение о системе, как и комментарий
+- [x] написать тест: каждый ключ схемы присутствует в событии при любом исходе (успех, ошибка API, сетевая ошибка) — набор не зависит от того, что случилось
+- [x] запустить тесты — должны проходить перед задачей 5
 
 ### Task 5: Различение двух 401
 

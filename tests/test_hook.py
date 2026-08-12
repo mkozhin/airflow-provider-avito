@@ -1611,6 +1611,36 @@ class TestRecordException:
 
 _DT_FROM = "2026-06-09T00:00:00+03:00"
 
+#: Every key a pushed event carries in schema version 2.
+_EVENT_SCHEMA_KEYS = {
+    "schema_version",
+    "outcome",
+    "level",
+    "offset",
+    "date_time_from",
+    "attempt",
+    "max_attempts",
+    "after_token_refresh",
+    "account_id",
+    "sent_at",
+    "request_method",
+    "request_url",
+    "request_headers",
+    "request_body",
+    "http_status",
+    "duration_ms",
+    "calls_count",
+    "calls_shape_ok",
+    "payload_kind",
+    "error_code",
+    "error_message",
+    "exception_type",
+    "exception_message",
+    "rate_limit_limit",
+    "rate_limit_remaining",
+    "response_body",
+}
+
 
 def _loki_mock() -> MagicMock:
     """A stand-in bound to the real LokiClient API, so a changed `push` breaks the tests."""
@@ -1652,39 +1682,48 @@ class TestMakeRequestEventOutcomes:
         assert event["date_time_from"] == _DT_FROM
         assert event["attempt"] == 1
         assert event["max_attempts"] == 4
-        assert event["schema_version"] == 1
+        assert event["schema_version"] == 2
         assert isinstance(event["duration_ms"], int) and event["duration_ms"] >= 0
         sent_at = datetime.fromisoformat(event["sent_at"])
         assert sent_at.tzinfo is timezone.utc
         assert event["exception_type"] is None
         assert event["exception_message"] is None
 
-    def test_event_carries_the_full_schema_v1_key_set(self):
+    def test_event_carries_the_full_schema_key_set(self):
         """The key set is a contract: a consumer's dashboard breaks when it changes."""
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, {"calls": []})):
             hook._make_request("tok", 0, _DT_FROM)
-        assert set(_only_event(hook)) == {
-            "schema_version",
-            "outcome",
-            "offset",
-            "date_time_from",
-            "attempt",
-            "max_attempts",
-            "account_id",
-            "sent_at",
-            "http_status",
-            "duration_ms",
-            "calls_count",
-            "calls_shape_ok",
-            "payload_kind",
-            "error_code",
-            "error_message",
-            "exception_type",
-            "exception_message",
-            "rate_limit_limit",
-            "rate_limit_remaining",
-        }
+        assert len(_EVENT_SCHEMA_KEYS) == 26
+        assert set(_only_event(hook)) == _EVENT_SCHEMA_KEYS
+
+    def test_the_key_set_is_the_same_whatever_happened(self):
+        """One dashboard reads every event, so the shape cannot depend on the outcome."""
+        hook = _make_hook_with_loki()
+        error_body = {"calls": [], "error": {"code": 7, "message": "nope"}}
+        responses = [
+            _mock_response(200, {"calls": [_sample_call()]}),
+            _mock_response(200, error_body),
+            requests.ConnectTimeout("timed out"),
+        ]
+        with patch("requests.post", side_effect=responses):
+            hook._make_request("tok", 0, _DT_FROM)
+            for _ in range(2):
+                with pytest.raises(AirflowException):
+                    hook._make_request("tok", 0, _DT_FROM)
+        outcomes = [event["outcome"] for event in _events(hook)]
+        assert outcomes == ["success", "api_error", "network_error"]
+        for event in _events(hook):
+            assert set(event) == _EVENT_SCHEMA_KEYS
+
+    def test_the_request_line_is_recorded(self):
+        hook = _make_hook_with_loki()
+        with patch("requests.post", return_value=_mock_response(200, {"calls": []})) as post:
+            hook._make_request("tok", 0, _DT_FROM)
+        event = _only_event(hook)
+        assert event["request_method"] == "POST"
+        assert event["request_url"] == post.call_args.args[0]
+        assert event["request_url"] == "https://api.avito.ru/cpa/v2/callsByTime"
 
     @pytest.mark.parametrize(
         "body", [{"calls": []}, {"result": {"calls": []}}], ids=["flat", "wrapped"]
