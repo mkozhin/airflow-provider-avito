@@ -385,6 +385,7 @@ def _new_event(
     datetime_from: str,
     attempt: int,
     max_attempts: int,
+    after_refresh: bool,
     account_id: str | None,
     url: str,
 ) -> dict:
@@ -402,7 +403,7 @@ def _new_event(
         "date_time_from": datetime_from,
         "attempt": attempt,
         "max_attempts": max_attempts,
-        "after_token_refresh": False,
+        "after_token_refresh": after_refresh,
         "account_id": account_id,
         "sent_at": datetime.now(timezone.utc).isoformat(),
         "request_method": "POST",
@@ -639,11 +640,18 @@ class AvitoHook(BaseHook):
             self._token = self._fetch_token(client_id, client_secret)
         return self._token
 
-    def _make_request(self, token: str, offset: int, datetime_from: str) -> dict:
+    def _make_request(
+        self, token: str, offset: int, datetime_from: str, *, after_refresh: bool = False
+    ) -> dict:
         """POST to callsByTime with retry on 429/5xx and _AvitoAuthError on 401.
 
         On HTTP-200 responses with a non-empty ``response["error"]`` field,
         raises AirflowException.
+
+        ``after_refresh`` tells the event which call of the auth cycle this is:
+        the caller sets it on the retry that follows a token refresh, so the two
+        calls stay apart in Loki even though both report ``attempt = 1``.  It
+        describes the call, not its result, and never touches control flow.
 
         Every attempt emits exactly one diagnostic event to ``self._loki`` when
         a client is configured. The event records what happened and never
@@ -673,6 +681,7 @@ class AvitoHook(BaseHook):
                 datetime_from=datetime_from,
                 attempt=attempt + 1,
                 max_attempts=max_attempts,
+                after_refresh=after_refresh,
                 account_id=self._resolved_account_id,
                 url=url,
             )
@@ -859,7 +868,9 @@ class AvitoHook(BaseHook):
 
         On HTTP 401 (``_AvitoAuthError``): resets ``self._token``, fetches a
         fresh token, and retries the request exactly once.  If the retry also
-        returns 401 an ``AirflowException`` is raised.
+        returns 401 an ``AirflowException`` is raised.  The retry carries
+        ``after_refresh=True``, which is what tells a 401 that fixes itself
+        apart from one that means access is gone.
         """
         client_id, client_secret = self._ensure_credentials()
 
@@ -870,7 +881,7 @@ class AvitoHook(BaseHook):
             self._token = None
             new_token = self._get_token(client_id, client_secret)
             try:
-                return self._make_request(new_token, offset, datetime_from)
+                return self._make_request(new_token, offset, datetime_from, after_refresh=True)
             except _AvitoAuthError as e:
                 self._token = None  # ensure next invocation fetches fresh
                 raise AirflowException("Avito API returned 401 after token refresh") from e

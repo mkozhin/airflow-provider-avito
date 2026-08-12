@@ -539,12 +539,12 @@ _TOKEN_TAIL = 4
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] добавить keyword-параметр `after_refresh: bool = False` в `_make_request`; передать `after_refresh=True` из второго вызова в `_request_calls_page`
-- [ ] заполнять `after_token_refresh` этим значением
-- [ ] **проверить построчно, что control flow не изменился**: типы, тексты и `__cause__` исключений, точка `return data`
-- [ ] написать композитные тесты через `_request_calls_page`: **оба** сценария дают `after_token_refresh` `False`/`True` — и 401 → refresh → 200, и 401 → refresh → 401. Поле описывает, каким по счёту был вызов, а не чем он закончился
-- [ ] написать тест: прямой вызов `_make_request` без параметра даёт `after_token_refresh is False`
-- [ ] запустить тесты — должны проходить перед задачей 6
+- [x] добавить keyword-параметр `after_refresh: bool = False` в `_make_request`; передать `after_refresh=True` из второго вызова в `_request_calls_page`
+- [x] заполнять `after_token_refresh` этим значением
+- [x] **проверить построчно, что control flow не изменился**: типы, тексты и `__cause__` исключений, точка `return data`
+- [x] написать композитные тесты через `_request_calls_page`: **оба** сценария дают `after_token_refresh` `False`/`True` — и 401 → refresh → 200, и 401 → refresh → 401. Поле описывает, каким по счёту был вызов, а не чем он закончился
+- [x] написать тест: прямой вызов `_make_request` без параметра даёт `after_token_refresh is False`
+- [x] запустить тесты — должны проходить перед задачей 6
 
 ### Task 6: Поля запроса в событии
 

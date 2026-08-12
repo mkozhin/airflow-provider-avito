@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, create_autospec, patch
 
@@ -2190,6 +2191,44 @@ class TestRequestCallsPageEvents:
         assert len(events) == 2
         assert all(e["outcome"] == "auth_error" for e in events)
         assert all(e["http_status"] == 401 for e in events)
+
+    @pytest.mark.parametrize(
+        "second_status, retry_outcome",
+        [
+            (200, nullcontext()),
+            (401, pytest.raises(AirflowException, match="after token refresh")),
+        ],
+        ids=["refresh_worked", "still_401"],
+    )
+    def test_the_flag_says_which_call_it_was_not_how_it_ended(
+        self, second_status, retry_outcome
+    ):
+        """Both calls of the auth cycle report ``attempt = 1``; the flag tells them apart.
+
+        It is set on the call that follows the refresh whether that call
+        succeeds or returns 401 again — the distinction the level rule needs is
+        "which try was this", and the outcome is recorded separately.
+        """
+        hook = _make_hook_with_loki_and_token()
+        second = _mock_response(second_status, {"calls": [], "error": None})
+
+        with patch("requests.post", side_effect=[_mock_response(401), second]):
+            with retry_outcome:
+                hook._request_calls_page(0, _DT_FROM)
+
+        events = _events(hook)
+        assert [e["attempt"] for e in events] == [1, 1]
+        assert [e["after_token_refresh"] for e in events] == [False, True]
+
+    def test_a_direct_request_reports_no_refresh_behind_it(self):
+        """The default keeps callers that own no auth cycle out of the error half."""
+        hook = _make_hook_with_loki()
+
+        with patch("requests.post", return_value=_mock_response(401)):
+            with pytest.raises(_AvitoAuthError):
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert _only_event(hook)["after_token_refresh"] is False
 
 
 class TestFailingPushIsInert:
