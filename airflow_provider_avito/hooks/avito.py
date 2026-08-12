@@ -702,6 +702,9 @@ class AvitoHook(BaseHook):
             event["request_body"] = dict(body)
             started = time.monotonic()
             retry_delay: float | None = None  # set only for a non-final retryable response
+            # Per attempt, so that a network failure reports the absence of a
+            # response instead of the body the previous attempt received.
+            resp: requests.Response | None = None
             try:
                 try:
                     resp = requests.post(url, json=body, headers=headers, timeout=30)
@@ -775,16 +778,25 @@ class AvitoHook(BaseHook):
                     in_flight is None or isinstance(in_flight, Exception)
                 ):
                     try:
+                        # The level table is the content policy as well as the
+                        # severity: an intelligible answer stays in the process,
+                        # everything else travels with its body. Moving a row
+                        # between levels changes what leaves the process.
+                        event["level"] = _event_level(event)
+                        if event["level"] != "info":
+                            event["response_body"] = _bounded_body(resp, token)
                         self._loki.push(event)
-                    except Exception as push_error:
+                    except Exception as diag_error:
                         # Defense in depth: a raise here would replace the exception
-                        # in flight. The type, not the text or a traceback — an
-                        # unexpected push failure can carry the environment's proxy
-                        # URL, credentials included. Task-control interruptions
-                        # derive from BaseException and travel on (see CONTEXT.md).
+                        # in flight, so everything diagnostics does — reading the
+                        # body included — is covered. The type, not the text or a
+                        # traceback: an unexpected failure can carry the
+                        # environment's proxy URL, credentials included.
+                        # Task-control interruptions derive from BaseException and
+                        # travel on (see CONTEXT.md).
                         log.debug(
-                            "Diagnostic push raised %s; ignoring",
-                            type(push_error).__name__,
+                            "Diagnostics raised %s; the event is dropped",
+                            type(diag_error).__name__,
                         )
 
             # Reached only on the non-final retryable-status branch: the event is

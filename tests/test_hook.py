@@ -70,6 +70,9 @@ def _mock_response(
     resp.status_code = status_code
     resp.json.return_value = json_data if json_data is not None else {}
     resp.text = str(json_data)
+    # The bytes a real response carries, so a body read gets a body.
+    resp.encoding = "utf-8"
+    resp.content = resp.text.encode()
     resp.headers = headers or {}
     return resp
 
@@ -2119,7 +2122,8 @@ class TestMakeRequestEventPrivacy:
                 hook._make_request("tok", 0, _DT_FROM)
         self._assert_clean(_only_event(hook))
 
-    def test_error_details_and_body_never_reach_the_event(self):
+    def test_the_body_travels_while_the_summary_stays_a_summary(self):
+        """An api_error carries its body; `error_message` is still built from a vocabulary."""
         hook = _make_hook_with_loki()
         error = {
             "code": 1002,
@@ -2131,11 +2135,14 @@ class TestMakeRequestEventPrivacy:
             },
         }
         resp = _mock_response(200, {"calls": [_sample_call()], "error": error})
-        resp.text = "+79001234567 SEKRET https://example.com/record/1"
         with patch("requests.post", return_value=resp):
             with pytest.raises(AirflowException):
                 hook._make_request("tok", 0, _DT_FROM)
-        self._assert_clean(_only_event(hook))
+        event = _only_event(hook)
+        for marker in self._MARKERS:
+            assert marker in event["response_body"]
+            assert marker not in event["error_message"]
+        assert event["error_message"] == "request failed"
 
     def test_response_body_of_a_failed_status_never_reaches_the_event(self):
         hook = _make_hook_with_loki()
@@ -2146,7 +2153,9 @@ class TestMakeRequestEventPrivacy:
                 hook._make_request("tok", 0, _DT_FROM)
         self._assert_clean(_only_event(hook))
 
-    def test_a_decoder_message_quoting_the_body_never_reaches_the_event(self, monkeypatch):
+    def test_a_decoder_message_quoting_the_body_stays_out_of_exception_message(
+        self, monkeypatch
+    ):
         """The pure-Python JSON scanner formats an invalid escape around a body character."""
         decoder = json.JSONDecoder()
         decoder.parse_string = json.decoder.py_scanstring
@@ -2163,9 +2172,12 @@ class TestMakeRequestEventPrivacy:
         assert "ю" in excinfo.value.msg  # the decoder did quote the body
 
         event = _only_event(hook)
-        self._assert_clean(event)
         assert event["outcome"] == "invalid_json"
-        assert "ю" not in json.dumps(event, ensure_ascii=False, default=str)
+        # The document itself is the point of `response_body`; `exception_message`
+        # is built from `_DECODER_MESSAGES` and carries no character of it.
+        assert "SEKRET" in event["response_body"]
+        assert "ю" not in event["exception_message"]
+        assert "SEKRET" not in event["exception_message"]
 
 
 # ---------------------------------------------------------------------------
@@ -2413,6 +2425,143 @@ class TestInterruptedPushStopsTheTask:
 
         hook._loki.push.assert_not_called()
         assert excinfo.value.args == exc.args
+
+
+class _ResponseSpy:
+    """A response whose body reads are observable.
+
+    The shared ``_mock_response`` assigns ``text`` as a plain attribute, so an
+    assertion that the body went untouched would hold whatever the code did;
+    here every read of ``text`` or ``content`` is counted.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        json_data: object | None = None,
+        headers: dict | None = None,
+        json_error: BaseException | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self._json = {} if json_data is None else json_data
+        self._json_error = json_error
+        self.headers = headers or {}
+        self.encoding = "utf-8"
+        self._raw = json.dumps(self._json, ensure_ascii=False).encode()
+        self.body_reads = 0
+
+    def json(self) -> object:
+        if self._json_error is not None:
+            raise self._json_error
+        return self._json
+
+    @property
+    def text(self) -> str:
+        self.body_reads += 1
+        return self._raw.decode()
+
+    @property
+    def content(self) -> bytes:
+        self.body_reads += 1
+        return self._raw
+
+
+class TestBodyIsReadOnlyForAnEventThatTravels:
+    """The body is read where the event is pushed, and nowhere else."""
+
+    def test_diagnostics_off_leaves_the_body_alone(self):
+        """A success path: the only branch that touches `.text` on its own is 4xx."""
+        hook = _make_hook()
+        assert hook._loki is None
+        resp = _ResponseSpy(200, {"calls": [_sample_call()]})
+
+        with patch("requests.post", return_value=resp):
+            hook._make_request("tok", 0, _DT_FROM)
+
+        assert resp.body_reads == 0
+
+    def test_a_stop_after_the_response_arrived_leaves_the_body_alone(self):
+        """The response is in hand, so skipping the read is a decision, not an accident."""
+        hook = _make_hook_with_loki()
+        resp = _ResponseSpy(
+            200, {"calls": []}, json_error=AirflowTaskTerminated("SIGTERM")
+        )
+
+        with patch("requests.post", return_value=resp):
+            with pytest.raises(AirflowTaskTerminated):
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert resp.body_reads == 0
+        hook._loki.push.assert_not_called()
+
+    def test_a_network_error_reports_no_body_of_the_previous_attempt(self):
+        """`resp` belongs to the attempt: the retry that never answered has none."""
+        hook = _make_hook_with_loki()
+        failure = requests.RequestException("connection reset")
+
+        with patch(
+            "requests.post", side_effect=[_mock_response(503, {"e": 1}), failure]
+        ):
+            with patch("time.sleep"):
+                with pytest.raises(AirflowException):
+                    hook._make_request("tok", 0, _DT_FROM)
+
+        first, second = _events(hook)
+        assert first["outcome"] == "retryable_error"
+        assert first["response_body"] == "{'e': 1}"
+        assert second["outcome"] == "network_error"
+        assert second["response_body"] is None
+
+
+class TestABrokenHelperOnlyCostsTheEvent:
+    """A defect in the diagnostics helpers drops the event and nothing else."""
+
+    @pytest.mark.parametrize(
+        "helper", ["_event_level", "_bounded_body"], ids=["level", "body"]
+    )
+    def test_the_original_exception_reaches_the_caller(self, helper):
+        hook = _make_hook_with_loki()
+        target = f"airflow_provider_avito.hooks.avito.{helper}"
+
+        with patch(target, side_effect=RuntimeError("helper is broken")):
+            with patch("requests.post", return_value=_mock_response(401)):
+                with pytest.raises(_AvitoAuthError, match="401 Unauthorized") as excinfo:
+                    hook._make_request("tok", 0, _DT_FROM)
+
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
+        hook._loki.push.assert_not_called()
+
+    def test_the_success_path_still_returns_the_body(self):
+        hook = _make_hook_with_loki()
+        body = {"calls": [_sample_call()]}
+
+        with patch(
+            "airflow_provider_avito.hooks.avito._event_level",
+            side_effect=RuntimeError("helper is broken"),
+        ):
+            with patch("requests.post", return_value=_mock_response(200, body)):
+                assert hook._make_request("tok", 0, _DT_FROM) == body
+
+        hook._loki.push.assert_not_called()
+
+    def test_a_broken_helper_is_logged_as_a_type(self, caplog):
+        hook = _make_hook_with_loki()
+
+        with caplog.at_level(logging.DEBUG, logger="airflow_provider_avito.hooks.avito"):
+            with patch(
+                "airflow_provider_avito.hooks.avito._event_level",
+                side_effect=RuntimeError("helper is broken"),
+            ):
+                with patch("requests.post", return_value=_mock_response(200, {"calls": []})):
+                    hook._make_request("tok", 0, _DT_FROM)
+
+        records = [
+            r for r in caplog.records if r.name == "airflow_provider_avito.hooks.avito"
+        ]
+        assert len(records) == 1
+        assert "RuntimeError" in records[0].getMessage()
+        assert "helper is broken" not in records[0].getMessage()
 
 
 # ---------------------------------------------------------------------------
