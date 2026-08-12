@@ -284,6 +284,45 @@ def _bounded_header(value: object) -> str | None:
     return _truncate(value, limit=_HEADER_LIMIT)
 
 
+def _bounded_body(resp: requests.Response | None, token: object) -> str | None:
+    """Return the response text bounded to :data:`_BODY_LIMIT`, or ``None``.
+
+    Reads a bounded slice of the raw bytes rather than ``Response.text``, and
+    decodes it with the encoding the response declares.  The API answers
+    ``Content-Type: application/json`` without a charset, so ``Response.text``
+    would run the whole body through charset detection — a full pass over
+    however many megabytes a proxy decided to return, inside ``finally``, with
+    an exception in flight.  Slicing first keeps the cost proportional to the
+    limit instead of to the answer.
+
+    Runs inside the instrumented request, so it never raises on the failures it
+    exists for: a missing response and bytes that cannot be read or decoded are
+    reported as the absence of a value, never as an exception that would change
+    what the caller sees.
+
+    The live token is cut out of the text: a server or a proxy can echo the
+    ``Authorization`` header back in an error body, and the token is the one
+    secret this event never carries.
+    """
+    if resp is None:
+        return None
+    try:
+        # Four bytes is the widest a UTF-8 character gets, so the slice always
+        # holds at least `_BODY_LIMIT` characters; the truncation below trims
+        # the rest.
+        raw = resp.content[: _BODY_LIMIT * 4]
+        text = raw.decode(resp.encoding or "utf-8", errors="replace")
+    except Exception:
+        return None
+    if type(text) is not str:
+        return None
+    if type(token) is str and token:
+        text = text.replace(token, _TOKEN_REDACTED)
+    if len(text) <= _BODY_LIMIT:
+        return text
+    return text[: _BODY_LIMIT - len(_TRUNCATED_SUFFIX)] + _TRUNCATED_SUFFIX
+
+
 def _decoder_position(exc: BaseException) -> str | None:
     """Describe where JSON decoding gave up, or return ``None`` when unknowable.
 

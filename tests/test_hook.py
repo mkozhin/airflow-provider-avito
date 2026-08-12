@@ -12,12 +12,16 @@ from airflow.models import Connection
 
 from airflow_provider_avito.hooks.avito import (
     CALL_FIELDS,
+    _BODY_LIMIT,
     _OUTCOME_UNKNOWN,
     _TOKEN_HEAD,
+    _TOKEN_REDACTED,
     _TOKEN_TAIL,
+    _TRUNCATED_SUFFIX,
     Account,
     AvitoHook,
     _AvitoAuthError,
+    _bounded_body,
     _bounded_header,
     _decoder_position,
     _event_level,
@@ -1207,6 +1211,137 @@ class TestBoundedHeader:
         result = _bounded_header(_HostileStr("100"))
 
         assert result == "<non-str header: _HostileStr>"
+
+
+# ---------------------------------------------------------------------------
+# Test _bounded_body
+# ---------------------------------------------------------------------------
+
+
+class _SlicedBytes:
+    """Bytes that remember the slice asked of them and hand back only that."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.slice_stop: int | None = None
+
+    def __getitem__(self, item: slice) -> bytes:
+        self.slice_stop = item.stop
+        return self._data[item]
+
+
+class _BodySpy:
+    """A response stand-in that counts every read of ``.text``.
+
+    The shared ``_mock_response`` assigns ``text`` as a plain attribute, so a
+    read of it leaves no trace; here it does.
+    """
+
+    def __init__(self, data: bytes, encoding: str | None = "utf-8") -> None:
+        self.encoding = encoding
+        self.content_bytes = _SlicedBytes(data)
+        self._data = data
+        self.text_reads = 0
+
+    @property
+    def content(self) -> _SlicedBytes:
+        return self.content_bytes
+
+    @property
+    def text(self) -> str:
+        self.text_reads += 1
+        return self._data.decode(self.encoding or "utf-8", errors="replace")
+
+
+class TestBoundedBody:
+    def test_short_body_is_copied_as_it_is(self):
+        resp = _BodySpy(b'{"result": {"calls": []}}')
+
+        assert _bounded_body(resp, "tok") == '{"result": {"calls": []}}'
+
+    def test_body_exactly_at_the_limit_is_not_truncated(self):
+        body = "x" * _BODY_LIMIT
+        resp = _BodySpy(body.encode())
+
+        result = _bounded_body(resp, "tok")
+
+        assert result == body
+        assert not result.endswith(_TRUNCATED_SUFFIX)
+
+    def test_longer_body_is_cut_within_the_limit_and_says_so(self):
+        resp = _BodySpy(b"x" * (_BODY_LIMIT * 3))
+
+        result = _bounded_body(resp, "tok")
+
+        assert len(result) == _BODY_LIMIT
+        assert result.endswith(_TRUNCATED_SUFFIX)
+
+    def test_the_body_is_read_as_a_bounded_slice_of_bytes(self):
+        """Cost follows the limit, not the size of the answer, and ``.text`` stays shut."""
+        resp = _BodySpy(b"y" * (_BODY_LIMIT * 40))
+
+        result = _bounded_body(resp, "tok")
+
+        assert resp.text_reads == 0
+        assert resp.content_bytes.slice_stop == _BODY_LIMIT * 4
+        assert len(result) == _BODY_LIMIT
+
+    def test_a_missing_response_is_the_absence_of_a_value(self):
+        assert _bounded_body(None, "tok") is None
+
+    def test_a_body_that_cannot_be_read_is_the_absence_of_a_value(self):
+        class Unreadable:
+            encoding = "utf-8"
+
+            @property
+            def content(self) -> bytes:
+                raise RuntimeError("connection reset")
+
+        assert _bounded_body(Unreadable(), "tok") is None
+
+    def test_an_unknown_declared_encoding_is_the_absence_of_a_value(self):
+        resp = _BodySpy(b"{}", encoding="no-such-codec")
+
+        assert _bounded_body(resp, "tok") is None
+
+    def test_a_body_that_decodes_to_a_non_str_is_the_absence_of_a_value(self):
+        resp = MagicMock()
+        resp.encoding = "utf-8"
+
+        assert _bounded_body(resp, "tok") is None
+
+    def test_bytes_invalid_in_the_declared_encoding_become_replacement_characters(self):
+        resp = _BodySpy(b'{"m": "\xff\xfe"}')
+
+        result = _bounded_body(resp, "tok")
+
+        assert result == '{"m": "��"}'
+
+    def test_a_multibyte_character_split_by_the_slice_survives_as_a_bounded_string(self):
+        resp = _BodySpy(b"x" + "\U0001f600".encode() * (_BODY_LIMIT + 8))
+
+        result = _bounded_body(resp, "tok")
+
+        assert type(result) is str
+        assert len(result) == _BODY_LIMIT
+        assert result.startswith("x\U0001f600")
+        assert result.endswith(_TRUNCATED_SUFFIX)
+
+    def test_an_echoed_token_is_cut_out_of_the_body(self):
+        token = "eyJhbGciOiJIUzI1NiJ9c4f2"
+        body = f'{{"error": {{"message": "Bearer {token} rejected", "hdr": "{token}"}}}}'
+        resp = _BodySpy(body.encode())
+
+        result = _bounded_body(resp, token)
+
+        assert token not in result
+        assert result.count(_TOKEN_REDACTED) == 2
+
+    @pytest.mark.parametrize("token", [None, "", 12345, b"tok", ["tok"], _HostileStr("tok")])
+    def test_a_token_that_is_not_a_usable_string_leaves_the_body_alone(self, token):
+        resp = _BodySpy(b'{"result": {"calls": []}}')
+
+        assert _bounded_body(resp, token) == '{"result": {"calls": []}}'
 
 
 # ---------------------------------------------------------------------------
