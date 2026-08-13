@@ -14,7 +14,7 @@ Apache Airflow provider for [Avito CPA](https://developers.avito.ru/api-catalog/
 pip install airflow-provider-avito
 ```
 
-Requires Python 3.10+ and `apache-airflow>=2.9.1`.
+Requires Python 3.10+ and Airflow 2: `apache-airflow>=2.9.1,<3.0`.
 
 ## Connection
 
@@ -69,6 +69,8 @@ avito_calls_example()
 ```
 
 The operator writes one JSONL (or CSV) file per date to `{base_dir}/{safe_run_id}/{date}.json` and returns a `list[dict]` with `{"date": ..., "path": ..., "snapshot_ts": ...}` entries (`snapshot_ts` is `None` unless `add_snapshot_ts=True`).
+
+**Plan for a slow task.** The `callsByTime` endpoint allows one request a minute. A full page is held for 62 s before the next one is asked for, and a 429 is retried at that same spacing — the specification declares no `Retry-After`, so the pause comes from the rate it declares instead. A short page is followed by one more request, the one that confirms pagination is over, and that one goes out immediately. A page gives up after three retry pauses, 186 s, and the rare path through a token refresh doubles that to 372 s, because each of the two calls carries its own budget of attempts; retry pauses and the pause after a full page add up. Those figures are sleep alone, with the HTTP requests on top, so treat them as the lower bound when sizing `execution_timeout` (the example DAG allows two hours).
 
 ### Snapshot versioning (`add_snapshot_ts`)
 
@@ -130,7 +132,7 @@ When `add_snapshot_ts=True` and `output_format="json"`, a 19th field is added to
 
 Optional, off by default. With `loki_conn_id` set, the operator emits one diagnostic event per HTTP attempt against the Avito `callsByTime` endpoint — retries and the request repeated after a 401 token refresh each count as an attempt — to a [Loki](https://grafana.com/docs/loki/latest/) instance. An event describes how the attempt went (severity, outcome, timing, HTTP status, the shape of the raw page), the request as it went out, and — for every attempt whose answer was not intelligible — the raw response body, so a past run can be explained afterwards in Grafana. **Read [Content policy](#content-policy) before turning this on: on an anomalous answer the response body travels as it came, and the body is treated as arbitrary sensitive data.**
 
-Turning diagnostics on does not change the export: the same files, the same operator return value, the same exceptions with the same types and messages. A Loki outage cannot fail the task — the first push failure logs one WARNING and disables diagnostics for the rest of the run. The one cost is wall-clock: the push is synchronous, with a 2 s connect timeout and a 3 s read timeout, so an unresponsive Loki holds an attempt for about 5 s — once, before diagnostics switch themselves off. The read half bounds the quiet between received bytes rather than the whole exchange, so a Loki answering in a slow dribble can hold an attempt longer than that; only the response status is used, and the body is never downloaded. What diagnostics never absorb is the task being stopped: an `execution_timeout` firing or a SIGTERM arriving while a push is in flight interrupts the task there and then, exactly as it does with diagnostics off. A stop that arrives earlier — during the Avito request itself or the backoff pause — cancels the push instead of being held for it, so the interrupted attempt goes unreported and the task ends as promptly as it would with diagnostics off.
+Turning diagnostics on does not change the export: the same files, the same operator return value, the same exceptions with the same types and messages. A Loki outage cannot fail the task — the first push failure logs one WARNING and disables diagnostics for the rest of the run. The one cost is wall-clock: the push is synchronous, with a 2 s connect timeout and a 3 s read timeout, so an unresponsive Loki holds an attempt for about 5 s — once, before diagnostics switch themselves off. The read half bounds the quiet between received bytes rather than the whole exchange, so a Loki answering in a slow dribble can hold an attempt longer than that; only the response status is used, and the body is never downloaded. What diagnostics never absorb is the task being stopped: an `execution_timeout` firing or a SIGTERM arriving while a push is in flight interrupts the task there and then, exactly as it does with diagnostics off. A stop that arrives earlier, during the Avito request itself, cancels the push instead of being held for it, so the interrupted attempt goes unreported and the task ends as promptly as it would with diagnostics off. A stop during the pause before a retry arrives later than that attempt's push — the pause runs after it — so it leaves the event sent and prevents the next attempt.
 
 Only the `callsByTime` requests are instrumented. A run that fails before the first page — a broken connection `extra`, a failing OAuth2 token request, an unreadable connection during `account_id` resolution — sends nothing, so the absence of events for a `dag_run` is not evidence about it: it reads the same as diagnostics being off or Loki being unreachable.
 
@@ -233,7 +235,7 @@ The request bounds only the start of the period: the body carries `dateTimeFrom`
 | `empty_shape` | HTTP 200 in which no `calls` list of dicts was recognised — see below, the outcome covers both a quiet empty page and a run that fails |
 | `api_error` | HTTP 200 carrying an `error` object |
 | `auth_error` | HTTP 401 — the token is refreshed and the request repeated once |
-| `retryable_error` | HTTP 429, 500, 502, 503 or 504 — retried with backoff, or, on the last attempt, raised. Any other 5xx (`501`, `505`, …) is an `http_error` |
+| `retryable_error` | HTTP 429, 500, 502, 503 or 504 — retried, or, on the last attempt, raised. A 429 waits out the rate-limit window — 62 s, the declared minute plus margin; the other statuses walk a short backoff ladder indexed by attempt number, 1/2/4 s. Any other 5xx (`501`, `505`, …) is an `http_error` |
 | `http_error` | Any other non-200 status |
 | `network_error` | The request never completed (timeout, DNS, TLS, proxy) |
 | `invalid_json` | HTTP 200 whose body could not be parsed |
@@ -278,7 +280,7 @@ The quiet half — `empty_shape` with `payload_kind = "dict"` and `calls_count =
 
 The key is always present; `null` in it is not a promise that the level was `info`. Not reading a body saves the decode and the copy the event would carry, not the transfer: `requests` has the whole answer in memory by the time the attempt is classified, and on a non-200 status its first 200 characters go into the exception message either way.
 
-In a healthy run every event is `info`, so no body travels at all. Volume grows on empty and failing runs — and on retries: `retryable_error` with an attempt left is a `warn`, so **every** unsuccessful 429/5xx try ships its body, up to three per page in a 5xx storm.
+In a healthy run every event is `info`, so no body travels at all. Volume grows on empty and failing runs — and on retries: `retryable_error` with an attempt left is a `warn`, so **every** unsuccessful 429/5xx try ships its body: four of them when a storm exhausts a page's attempts — the three `warn` tries and the `error` that ends them — and twice that when a token refresh puts a second budget of attempts behind the same page. Retry events for a 429 stand a minute apart from one another, because the pause is derived from the request rate the API declares — the operation's description allows one request a minute — rather than from the answer, for which the specification declares neither a `Retry-After` header nor a reset time.
 
 One event is one Loki line, and Loki refuses a line longer than `limits_config.max_line_size` — 256 KB by default. With every bounded field at its budget and a body of control characters, the widest they get once JSON has escaped them, a line measures about 200 KB, so the default leaves room. An installation that lowered that limit — Grafana Cloud, a tuned self-hosted Loki — answers such a push with a non-204, and that first refusal disables diagnostics for the rest of the run, exactly as any other push failure does. Check `limits_config.max_line_size` on your instance before turning this on.
 

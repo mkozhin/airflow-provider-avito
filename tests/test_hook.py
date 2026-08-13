@@ -81,6 +81,11 @@ def _mock_response(
     return resp
 
 
+def _sleep_delays(mock_sleep: MagicMock) -> list:
+    """The delay each ``time.sleep`` call was given, in order."""
+    return [c.args[0] for c in mock_sleep.call_args_list]
+
+
 class _HostileStr(str):
     """A ``str`` subclass whose every string operation raises.
 
@@ -238,17 +243,53 @@ class TestMakeRequestRetry:
         fail = _mock_response(503)
         with patch("requests.post", side_effect=[fail, fail, fail, fail]):
             with patch("time.sleep"):
-                with pytest.raises(AirflowException, match="503"):
+                with pytest.raises(
+                    AirflowException, match=r"Avito API returned 503 for .*callsByTime \(attempt 4\)"
+                ):
                     hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
 
     def test_retries_on_429(self):
         hook = _make_hook()
         fail = _mock_response(429)
         ok = _mock_response(200, {"calls": [], "error": None})
-        with patch("requests.post", side_effect=[fail, ok]):
-            with patch("time.sleep"):
+        with patch("requests.post", side_effect=[fail, fail, ok]):
+            with patch("time.sleep") as mock_sleep:
                 result = hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
         assert result == {"calls": [], "error": None}
+        # A 429 waits out the whole rate-limit window, twice over.
+        assert _sleep_delays(mock_sleep) == [62, 62]
+
+    @pytest.mark.parametrize(
+        ("statuses", "expected"),
+        [([429, 503], [62, 2]), ([503, 429], [1, 62])],
+    )
+    def test_mixed_status_delays(self, statuses, expected):
+        """Each response picks its own pause: the window for 429, a rung for 5xx.
+
+        The ladder is indexed by attempt number, so the rung a 5xx gets depends
+        on where in the sequence it lands.
+        """
+        hook = _make_hook()
+        ok = _mock_response(200, {"calls": [], "error": None})
+        fails = [_mock_response(status) for status in statuses]
+        with patch("requests.post", side_effect=fails + [ok]):
+            with patch("time.sleep") as mock_sleep:
+                result = hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert result == {"calls": [], "error": None}
+        assert _sleep_delays(mock_sleep) == expected
+
+    def test_all_retries_exhausted_on_429_raises(self):
+        hook = _make_hook()
+        fail = _mock_response(429)
+        with patch("requests.post", side_effect=[fail] * 4) as mock_post:
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(
+                    AirflowException, match=r"Avito API returned 429 for .*callsByTime \(attempt 4\)"
+                ):
+                    hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert mock_post.call_count == 4
+        # No pause after the final attempt — it raises instead.
+        assert _sleep_delays(mock_sleep) == [62, 62, 62]
 
     def test_request_body_and_headers(self):
         hook = _make_hook()
@@ -266,17 +307,16 @@ class TestMakeRequestRetry:
         assert headers["Authorization"] == "Bearer mytoken"
         assert headers["X-Source"] == "airflow-provider-avito"
 
-    def test_sleep_backoff_delays(self):
-        from airflow_provider_avito.hooks.avito import _BACKOFF_DELAYS
-
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    def test_sleep_backoff_delays(self, status):
+        """Every retryable status but 429 walks the short ladder."""
         hook = _make_hook()
-        fails = [_mock_response(503)] * len(_BACKOFF_DELAYS)
+        fails = [_mock_response(status)] * 3
         ok = _mock_response(200, {"calls": [], "error": None})
         with patch("requests.post", side_effect=fails + [ok]):
             with patch("time.sleep") as mock_sleep:
                 hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
-        sleep_calls = [c.args[0] for c in mock_sleep.call_args_list]
-        assert sleep_calls == _BACKOFF_DELAYS
+        assert _sleep_delays(mock_sleep) == [1, 2, 4]
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +448,34 @@ class TestResolveAccountId:
 
 
 class TestGetCalls:
+    def test_retry_and_pagination_pauses_add_up(self):
+        """A page taken on the third attempt pays its retries and its own pause.
+
+        Patches ``requests.post`` rather than ``_make_request``: the retry
+        pauses this counts are taken inside the request, so the run has to go
+        through it for them to happen at all.
+        """
+        hook = _make_hook_with_token()
+        refused = _mock_response(429)
+        full_page = _mock_response(
+            200,
+            {
+                "calls": [
+                    _sample_call(i, "2026-06-09T10:00:00+03:00") for i in range(_PAGE_LIMIT)
+                ]
+            },
+        )
+        last_page = _mock_response(200, {"calls": []})
+
+        with patch("requests.post", side_effect=[refused, refused, full_page, last_page]):
+            with patch("time.sleep") as mock_sleep:
+                result = hook.get_calls("2026-06-09", "2026-06-09")
+
+        assert len(result) == _PAGE_LIMIT
+        # Two retries of the first page, then the pause before the second one:
+        # the pause between pages knows nothing of the retries before it.
+        assert _sleep_delays(mock_sleep) == [62, 62, 62]
+
     def test_nested_result_format(self):
         """API returns {'result': {'calls': [...]}} — real Avito response structure."""
         hook = _make_hook_with_token()
@@ -446,8 +514,9 @@ class TestGetCalls:
                 result = hook.get_calls("2026-06-09", "2026-06-09")
 
         assert len(result) == 1001
-        # Sleep only called between full pages (page1→page2), not after partial page2
-        assert mock_sleep.call_count == 1
+        # Sleep only called between full pages (page1→page2), not after partial
+        # page2, and it holds the whole rate-limit window.
+        mock_sleep.assert_called_once_with(62)
 
     def test_early_stop_past_date_to(self):
         hook = _make_hook_with_token()
@@ -639,6 +708,30 @@ class TestGetCalls:
 
 
 class TestRequestCallsPage:
+    def test_token_refresh_doubles_rate_limit_budget(self):
+        """Each call of the auth cycle carries its own budget of 429 pauses.
+
+        Patches ``requests.post`` rather than ``_make_request``: the budget is
+        spent inside the request, so the statuses have to reach it.
+        """
+        hook = _make_hook_with_token()
+        hook._fetch_token = MagicMock(return_value="new_tok")
+        refused = _mock_response(429)
+        # The first call has to survive to the 401: exhausting its attempts on
+        # 429 would raise there and never reach the refresh.
+        responses = [refused, refused, refused, _mock_response(401)] + [refused] * 4
+
+        with patch("requests.post", side_effect=responses) as mock_post:
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(
+                    AirflowException,
+                    match=r"Avito API returned 429 for .*callsByTime \(attempt 4\)",
+                ):
+                    hook._request_calls_page(0, "2026-06-09T00:00:00+03:00")
+
+        assert mock_post.call_count == 8
+        assert _sleep_delays(mock_sleep) == [62] * 6
+
     def test_token_refresh_on_401(self):
         """On first 401, resets token, fetches fresh one, retries — succeeds."""
         from airflow_provider_avito.hooks.avito import _AvitoAuthError
