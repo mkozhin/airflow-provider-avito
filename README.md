@@ -14,7 +14,7 @@ Apache Airflow provider for [Avito CPA](https://developers.avito.ru/api-catalog/
 pip install airflow-provider-avito
 ```
 
-Requires Python 3.10+ and `apache-airflow>=2.9.1`.
+Requires Python 3.10+ and Airflow 2: `apache-airflow>=2.9.1,<3.0`.
 
 ## Connection
 
@@ -70,7 +70,7 @@ avito_calls_example()
 
 The operator writes one JSONL (or CSV) file per date to `{base_dir}/{safe_run_id}/{date}.json` and returns a `list[dict]` with `{"date": ..., "path": ..., "snapshot_ts": ...}` entries (`snapshot_ts` is `None` unless `add_snapshot_ts=True`).
 
-**Plan for a slow task.** The `callsByTime` endpoint allows one request a minute, so pages go out 62 s apart and a 429 is retried at that same spacing — the specification declares no `Retry-After`, so the pause comes from the rate it declares instead. A page gives up after three such pauses, 186 s, and the rare path through a token refresh doubles that to 372 s, because each of the two calls carries its own budget of attempts; retry pauses and the pause between pages add up. Those figures are sleep alone, with the HTTP requests on top, so treat them as the lower bound when sizing `execution_timeout` (the example DAG allows two hours).
+**Plan for a slow task.** The `callsByTime` endpoint allows one request a minute. A full page is held for 62 s before the next one is asked for, and a 429 is retried at that same spacing — the specification declares no `Retry-After`, so the pause comes from the rate it declares instead. A short page is followed by one more request, the one that confirms pagination is over, and that one goes out immediately. A page gives up after three retry pauses, 186 s, and the rare path through a token refresh doubles that to 372 s, because each of the two calls carries its own budget of attempts; retry pauses and the pause after a full page add up. Those figures are sleep alone, with the HTTP requests on top, so treat them as the lower bound when sizing `execution_timeout` (the example DAG allows two hours).
 
 ### Snapshot versioning (`add_snapshot_ts`)
 
@@ -280,7 +280,7 @@ The quiet half — `empty_shape` with `payload_kind = "dict"` and `calls_count =
 
 The key is always present; `null` in it is not a promise that the level was `info`. Not reading a body saves the decode and the copy the event would carry, not the transfer: `requests` has the whole answer in memory by the time the attempt is classified, and on a non-200 status its first 200 characters go into the exception message either way.
 
-In a healthy run every event is `info`, so no body travels at all. Volume grows on empty and failing runs — and on retries: `retryable_error` with an attempt left is a `warn`, so **every** unsuccessful 429/5xx try ships its body, up to three per page in a 5xx storm. Retry events for a 429 stand a minute apart from one another, because the pause is derived from the request rate the API declares — the operation's description allows one request a minute — rather than from the answer, for which the specification declares neither a `Retry-After` header nor a reset time.
+In a healthy run every event is `info`, so no body travels at all. Volume grows on empty and failing runs — and on retries: `retryable_error` with an attempt left is a `warn`, so **every** unsuccessful 429/5xx try ships its body: four of them when a storm exhausts a page's attempts — the three `warn` tries and the `error` that ends them — and twice that when a token refresh puts a second budget of attempts behind the same page. Retry events for a 429 stand a minute apart from one another, because the pause is derived from the request rate the API declares — the operation's description allows one request a minute — rather than from the answer, for which the specification declares neither a `Retry-After` header nor a reset time.
 
 One event is one Loki line, and Loki refuses a line longer than `limits_config.max_line_size` — 256 KB by default. With every bounded field at its budget and a body of control characters, the widest they get once JSON has escaped them, a line measures about 200 KB, so the default leaves room. An installation that lowered that limit — Grafana Cloud, a tuned self-hosted Loki — answers such a push with a non-204, and that first refusal disables diagnostics for the rest of the run, exactly as any other push failure does. Check `limits_config.max_line_size` on your instance before turning this on.
 

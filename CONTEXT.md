@@ -24,9 +24,11 @@ Three things it settles that the code depends on:
   describes is `{"error": {"code": 429}}` and nothing else — so a wait after a
   refusal cannot be computed from the answer; the declared rate is the only
   thing to derive it from. `_RATE_LIMIT_DELAY` in `hooks/avito.py` is that
-  derivation: the minute plus two seconds of margin, spent both after a 429 and
-  between pages. The `X-RateLimit-*` headers name the limit and the remainder,
-  never the reset, so they stay diagnostic fields of the event.
+  derivation: the minute plus two seconds of margin, spent after a 429 and after
+  a full page. The request that follows a short page — the one confirming
+  pagination is over — is issued without it. The `X-RateLimit-*` headers name the
+  limit and the remainder, never the reset, so they stay diagnostic fields of the
+  event.
 - **Request shape.** `dateTimeFrom` and `limit` are required; `limit` declares no
   maximum, so the page size the provider sends is its own choice. There is no
   `dateTimeTo` parameter, which is why the end of the period is applied where the
