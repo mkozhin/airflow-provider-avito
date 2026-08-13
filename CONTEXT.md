@@ -20,10 +20,13 @@ provider calls exactly one of its eleven operations: `POST /cpa/v2/callsByTime`.
 Three things it settles that the code depends on:
 
 - **Rate limit.** The operation's description states one request a minute. The
-  document carries no `Retry-After` and no reset time — the 429 body is
-  `{"error": {"code": 429}}` and nothing else — so a wait after a refusal cannot
-  be computed from the answer; the declared rate is the only thing to derive it
-  from.
+  document declares no `Retry-After` and no reset time — the 429 response it
+  describes is `{"error": {"code": 429}}` and nothing else — so a wait after a
+  refusal cannot be computed from the answer; the declared rate is the only
+  thing to derive it from. `_RATE_LIMIT_DELAY` in `hooks/avito.py` is that
+  derivation: the minute plus two seconds of margin, spent both after a 429 and
+  between pages. The `X-RateLimit-*` headers name the limit and the remainder,
+  never the reset, so they stay diagnostic fields of the event.
 - **Request shape.** `dateTimeFrom` and `limit` are required; `limit` declares no
   maximum, so the page size the provider sends is its own choice. There is no
   `dateTimeTo` parameter, which is why the end of the period is applied where the
@@ -181,7 +184,7 @@ them.
 | `get_accounts` | catch-all → return `[]` (callers must tolerate empty list) |
 | `_get_credentials` | raise `AirflowException` with a message containing `'client_id'` (missing creds) or the `account_id` value (not found / missing) |
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |
-| `_request_calls_page` | raises `AirflowException` on second consecutive 401; other HTTP errors propagate from `_make_request` |
+| `_request_calls_page` | raises `AirflowException` on second consecutive 401; other HTTP errors propagate from `_make_request`. A 429 waits out the declared rate-limit window, so exhausting the attempts sleeps through one window per retry — three of them — and the path through a token refresh doubles that, being two `_make_request` calls each with its own attempt budget; network time lies on top |
 | `_resolve_account_id` | a connection-read error propagates and aborts the export (never a silent `None`) |
 | Diagnostics helpers in the `finally` guard | `_emit_event` — `_event_level`, `_bounded_body` and the push itself — runs inside one `try`, so a raise from any of them drops the event with one DEBUG line naming the type — no WARNING, and the circuit breaker stays closed, unlike a push failure. The exception in flight is untouched |
 | `LokiClient.push` | catch-all → one WARNING, then permanently disabled. Diagnostics observe control flow, never steer it: every exception leaving `_make_request` keeps its type, message and `__cause__`, and a push failure changes neither. The one observable cost is wall-clock — the push is synchronous with a 2 s connect and 3 s read timeout, so an unresponsive Loki holds a single attempt for ~5 s before the circuit breaker fires; the read half bounds the quiet between bytes rather than the whole exchange, so a dribbling answer can hold it longer |
