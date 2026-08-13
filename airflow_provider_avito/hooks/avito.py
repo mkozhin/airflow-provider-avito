@@ -1079,10 +1079,9 @@ class AvitoHook(BaseHook):
         range.
 
         A pause of one minute plus a small margin — the endpoint's rate-limit
-        window — follows every full page, which is what respects the 1 req/min
-        rate limit on this endpoint. A short page is followed by one more
-        request, the one confirming pagination is over, and that one is issued
-        without a pause.
+        window, which allows one request a minute — follows every full page. A
+        short page is followed by one more request, the one confirming
+        pagination is over, and that one is issued without a pause.
 
         Auth-lifecycle (credential caching, token refresh on 401) is fully
         delegated to :meth:`_request_calls_page`.
