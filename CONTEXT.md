@@ -10,6 +10,30 @@
 | **single-form** | `connection.extra` with top-level `client_id` / `client_secret` and no `accounts` key. Used when a single Avito account is sufficient. |
 | **multi-form** | `connection.extra` with an `accounts` array. Each entry must have `id`; `client_id` / `client_secret` are required for actual API calls. |
 
+## API specification
+
+`swagger.json` in the repository root is the OpenAPI 3.0.0 document for the Avito
+CPA API (`CPA Авито`, version 1, server `https://api.avito.ru/`), exported from
+Avito's API catalogue. It is the source of truth for what the API promises. The
+provider calls exactly one of its eleven operations: `POST /cpa/v2/callsByTime`.
+
+Three things it settles that the code depends on:
+
+- **Rate limit.** The operation's description states one request a minute. The
+  document carries no `Retry-After` and no reset time — the 429 body is
+  `{"error": {"code": 429}}` and nothing else — so the wait after a refusal is
+  derived from the declared rate rather than computed from the answer.
+- **Request shape.** `dateTimeFrom` and `limit` are required; `limit` declares no
+  maximum, so the page size the provider sends is its own choice. There is no
+  `dateTimeTo` parameter, which is why the end of the period is applied where the
+  records are read rather than where they are requested. `offset` defaults to 0
+  and carries a note that advancing `dateTimeFrom` by the previous page's highest
+  `startTime` performs better.
+- **Scope of the promise.** Only 200 and 429 are described for this operation, so
+  the 401 and 5xx handling in `_make_request` is this provider's own convention.
+  The declared answer is `{calls, error}` at the top level while the API sends
+  `{result: {calls, error}}` in practice, which is why `get_calls` unwraps both.
+
 ## Key seams (architectural boundaries)
 
 ### `parse_connection(extra: dict) -> AvitoConnectionConfig`
