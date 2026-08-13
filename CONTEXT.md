@@ -21,8 +21,9 @@ Three things it settles that the code depends on:
 
 - **Rate limit.** The operation's description states one request a minute. The
   document carries no `Retry-After` and no reset time — the 429 body is
-  `{"error": {"code": 429}}` and nothing else — so the wait after a refusal is
-  derived from the declared rate rather than computed from the answer.
+  `{"error": {"code": 429}}` and nothing else — so a wait after a refusal cannot
+  be computed from the answer; the declared rate is the only thing to derive it
+  from.
 - **Request shape.** `dateTimeFrom` and `limit` are required; `limit` declares no
   maximum, so the page size the provider sends is its own choice. There is no
   `dateTimeTo` parameter, which is why the end of the period is applied where the
