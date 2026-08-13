@@ -20,6 +20,14 @@ log = logging.getLogger(__name__)
 
 _RETRY_STATUSES = (429, 500, 502, 503, 504)
 _BACKOFF_DELAYS = [1, 2, 4]
+
+#: Seconds to wait out the endpoint's rate-limit window.  The API allows one
+#: request a minute and names no moment at which the window resets, so a pause
+#: shorter than the window repeats a request the limiter has just refused; the
+#: two seconds of margin stand for what the answer leaves unsaid — where the
+#: window's boundary falls and how long the request itself takes to reach it.
+_RATE_LIMIT_DELAY = 62
+
 _PAGE_LIMIT = 1000
 
 #: The one endpoint this provider instruments: every diagnostic event describes
@@ -789,6 +797,13 @@ class AvitoHook(BaseHook):
         On HTTP-200 responses with a non-empty ``response["error"]`` field,
         raises AirflowException.
 
+        The pause before a retry is chosen by the response status: a 429 waits
+        out the rate-limit window (:data:`_RATE_LIMIT_DELAY`), every other
+        retryable status walks the short backoff ladder
+        :data:`_BACKOFF_DELAYS`.  The attempt count is the same for every status
+        and comes from the length of that ladder, so shortening it cuts the
+        retries on 429 as well.
+
         ``after_refresh`` tells the event which call of the auth cycle this is:
         the caller sets it on the retry that follows a token refresh.  Each call
         keeps its own retry count and a 401 can land on any attempt of either,
@@ -882,13 +897,16 @@ class AvitoHook(BaseHook):
                     event["outcome"] = "auth_error"
                     raise _AvitoAuthError("Avito API returned 401 Unauthorized")
 
-                if resp.status_code == 429:
+                rate_limited = resp.status_code == 429
+                if rate_limited:
                     _record_rate_limit(event, resp)
 
                 if resp.status_code in _RETRY_STATUSES:
                     event["outcome"] = "retryable_error"
                     if attempt < max_attempts - 1:
-                        retry_delay = _BACKOFF_DELAYS[attempt]
+                        retry_delay = (
+                            _RATE_LIMIT_DELAY if rate_limited else _BACKOFF_DELAYS[attempt]
+                        )
                     else:
                         raise AirflowException(
                             f"Avito API returned {resp.status_code} for {_CALLS_URL} "
@@ -1060,8 +1078,9 @@ class AvitoHook(BaseHook):
         the ``date`` field (``startTime[:10]``) of each record against this
         range.
 
-        A ``time.sleep(62)`` is inserted **only** between pages (not after the
-        last page) to respect the 1 req/min rate limit on this endpoint.
+        A pause of one minute plus a small margin — the endpoint's rate-limit
+        window — is inserted **only** between pages (not after the last page) to
+        respect the 1 req/min rate limit on this endpoint.
 
         Auth-lifecycle (credential caching, token refresh on 401) is fully
         delegated to :meth:`_request_calls_page`.
@@ -1101,7 +1120,7 @@ class AvitoHook(BaseHook):
             offset += limit
             # Sleep ONLY if we are going to fetch another page (full page received).
             if len(calls) >= limit:
-                time.sleep(62)
+                time.sleep(_RATE_LIMIT_DELAY)
 
         log.info("Collected %d calls for %s — %s", len(result), date_from, date_to)
         return result
