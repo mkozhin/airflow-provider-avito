@@ -4,7 +4,7 @@ import copy
 import json
 import logging
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 from typing import NamedTuple
 from unittest.mock import MagicMock, create_autospec, patch
@@ -16,7 +16,11 @@ from airflow.models import Connection
 
 from airflow_provider_avito.hooks.avito import (
     CALL_FIELDS,
+    _AUTH_ERROR_CODES,
     _BODY_LIMIT,
+    _CALLS_URL,
+    _ERROR_CODE_MEANINGS,
+    _FATAL_ERROR_CODES,
     _OUTCOME_UNKNOWN,
     _PAGE_LIMIT,
     _TOKEN_HEAD,
@@ -30,7 +34,9 @@ from airflow_provider_avito.hooks.avito import (
     _bounded_body,
     _bounded_header,
     _decoder_position,
+    _describe_error_code,
     _event_level,
+    _find_error,
     _mask_token,
     _record_exception,
     _summarize_calls,
@@ -125,6 +131,23 @@ def _sample_call(
         "isArbitrageAvailable": True,
         "recordUrl": "https://example.com/record/1",
     }
+
+
+_AVITO_LOGGER = "airflow_provider_avito.hooks.avito"
+
+
+def _attempt_lines(caplog) -> list[str]:
+    """The lines unsuccessful attempts left in the task log, in order."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == _AVITO_LOGGER and r.levelno == logging.WARNING
+    ]
+
+
+def _body_error(code: object, message: object, **extra) -> dict:
+    """The wrapped shape the endpoint writes a refusal into."""
+    return {"result": {"error": {"code": code, "message": message, **extra}}}
 
 
 # ---------------------------------------------------------------------------
@@ -225,11 +248,71 @@ class TestMakeRequestRetry:
         assert result == {"calls": [], "error": None}
 
     def test_embedded_error_raises(self):
+        """A code no retry can change fails the attempt where it is read."""
         hook = _make_hook()
-        resp = _mock_response(200, {"calls": [], "error": {"code": 1002, "message": "bad"}})
-        with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException, match="error"):
+        resp = _mock_response(200, {"calls": [], "error": {"code": 1001, "message": "bad"}})
+        with patch("requests.post", return_value=resp) as post:
+            with pytest.raises(AirflowException, match="HTTP-200 with error"):
                 hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert post.call_count == 1
+
+    def test_a_transient_code_is_retried_until_the_attempts_run_out(self):
+        """Code 1003 is a timeout inside Avito: worth repeating, then worth failing."""
+        hook = _make_hook()
+        resp = _mock_response(200, {"result": {"error": {"code": 1003, "message": "timeout"}}})
+        with patch("requests.post", return_value=resp) as post:
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(AirflowException, match="HTTP-200 with error"):
+                    hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert post.call_count == 4
+        # An error in a 200 spent the quota, so every pause is the window.
+        assert _sleep_delays(mock_sleep) == [62, 62, 62]
+
+    def test_a_transient_code_gives_way_to_the_page_that_follows_it(self):
+        hook = _make_hook()
+        failed = _mock_response(200, {"result": {"error": {"code": 1003, "message": "timeout"}}})
+        page = {"calls": [_sample_call()]}
+        with patch("requests.post", side_effect=[failed, _mock_response(200, page)]):
+            with patch("time.sleep") as mock_sleep:
+                result = hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert result == page
+        assert _sleep_delays(mock_sleep) == [62]
+
+    def test_an_unknown_code_is_retried_too(self):
+        """A code the specification does not name costs minutes, not data."""
+        hook = _make_hook()
+        failed = _mock_response(200, {"error": {"code": 1099, "message": "who knows"}})
+        page = {"calls": []}
+        with patch("requests.post", side_effect=[failed, _mock_response(200, page)]):
+            with patch("time.sleep") as mock_sleep:
+                result = hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert result == page
+        assert _sleep_delays(mock_sleep) == [62]
+
+    def test_an_error_naming_neither_code_nor_message_is_retried_and_says_so(self):
+        """An error object that describes itself with nothing is still a refusal."""
+        hook = _make_hook()
+        resp = _mock_response(200, {"error": {"code": None, "message": None}})
+        with patch("requests.post", return_value=resp) as post:
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(AirflowException) as excinfo:
+                    hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert post.call_count == 4
+        assert _sleep_delays(mock_sleep) == [62, 62, 62]
+        assert str(excinfo.value) == (
+            "Avito API returned HTTP-200 with error: no code and no message"
+        )
+
+    @pytest.mark.parametrize("code", [1000, 1001, 1004, 400, 404])
+    def test_a_fatal_code_costs_no_pause_at_all(self, code):
+        hook = _make_hook()
+        resp = _mock_response(200, {"error": {"code": code, "message": "bad"}})
+        with patch("requests.post", return_value=resp) as post:
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(AirflowException, match="HTTP-200 with error"):
+                    hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert post.call_count == 1
+        mock_sleep.assert_not_called()
 
     def test_nonretryable_4xx_raises(self):
         hook = _make_hook()
@@ -277,6 +360,21 @@ class TestMakeRequestRetry:
                 result = hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
         assert result == {"calls": [], "error": None}
         assert _sleep_delays(mock_sleep) == expected
+
+    def test_a_body_error_and_a_5xx_each_keep_their_own_pause(self):
+        """One budget of attempts, two rules for the wait: the window, then a rung.
+
+        The ladder is indexed by attempt number, so the rung the 503 gets is the
+        second one even though the pause before it came from the 200 branch.
+        """
+        hook = _make_hook()
+        refused = _mock_response(200, {"result": {"error": {"code": 1003, "message": "t"}}})
+        ok = _mock_response(200, {"calls": []})
+        with patch("requests.post", side_effect=[refused, _mock_response(503), ok]):
+            with patch("time.sleep") as mock_sleep:
+                result = hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert result == {"calls": []}
+        assert _sleep_delays(mock_sleep) == [62, 2]
 
     def test_all_retries_exhausted_on_429_raises(self):
         hook = _make_hook()
@@ -995,7 +1093,7 @@ class TestGetCredentialsSanitization:
 
 
 # ---------------------------------------------------------------------------
-# Test _summarize_calls (diagnostics only — never influences control flow)
+# Test _summarize_calls (its `shape_ok` decides whether the export goes on)
 # ---------------------------------------------------------------------------
 
 
@@ -1007,15 +1105,25 @@ class TestSummarizeCalls:
         assert _summarize_calls({"result": {"calls": []}}) == (0, True, "dict")
 
     def test_missing_calls_key(self):
-        assert _summarize_calls({"result": {}}) == (None, False, "dict")
-        assert _summarize_calls({}) == (None, False, "dict")
+        assert _summarize_calls({"result": {}}) == (None, False, "calls_absent")
+        assert _summarize_calls({}) == (None, False, "calls_absent")
 
-    def test_empty_calls_value_reads_as_an_empty_page(self):
-        """get_calls substitutes an empty page for a falsy `calls`, so it is `dict`."""
+    def test_empty_calls_value_is_a_key_that_is_there(self):
+        """A falsy `calls` is a present key, so the label stays `dict`.
+
+        Such a body carries no list of records either, so the attempt ends on
+        it and it never reaches `get_calls`; the label says which of the two
+        ways the shape failed, not what happens next.
+        """
         assert _summarize_calls({"calls": None}) == (None, False, "dict")
         assert _summarize_calls({"calls": ""}) == (None, False, "dict")
         assert _summarize_calls({"calls": {}}) == (None, False, "dict")
         assert _summarize_calls({"calls": 0}) == (None, False, "dict")
+
+    def test_an_absent_calls_key_is_told_from_a_falsy_one(self):
+        """Two bodies, both unreadable, distinguished by which half failed."""
+        assert _summarize_calls({})[2] == "calls_absent"
+        assert _summarize_calls({"calls": None})[2] == "dict"
 
     def test_non_empty_calls_that_is_not_a_list(self):
         """get_calls keeps such a value and fails on its elements — its own label."""
@@ -1044,7 +1152,7 @@ class TestSummarizeCalls:
         assert _summarize_calls({"calls": [{"id": 1}, "x"]}) == (2, False, "dict")
 
     def test_payload_kind_is_a_bounded_label(self):
-        """payload_kind is one of four constants, never derived from the body."""
+        """payload_kind is one of five constants, never derived from the body."""
         bodies = [
             {"calls": [{"id": 1}]},
             {"result": {"calls": []}},
@@ -1062,7 +1170,13 @@ class TestSummarizeCalls:
             {"calls": ["leaked-value"]},
         ]
         kinds = {_summarize_calls(body)[2] for body in bodies}
-        assert kinds <= {"dict", "calls_non_list", "result_non_dict", "non_dict"}
+        assert kinds <= {
+            "dict",
+            "calls_absent",
+            "calls_non_list",
+            "result_non_dict",
+            "non_dict",
+        }
 
     def test_never_raises_on_odd_values(self):
         class Weird:
@@ -1077,6 +1191,17 @@ class TestSummarizeCalls:
         assert _summarize_calls(Weird()) == (None, False, "non_dict")
         # get_calls raises on such a value too, so it belongs to the loud label.
         assert _summarize_calls({"calls": Unbooleanable()}) == (None, False, "calls_non_list")
+
+    def test_a_container_that_answers_with_code_of_its_own_is_unreadable(self):
+        """The answer steers the export, so the guarantee covers the body itself."""
+
+        class HostileLen(list):
+            def __len__(self):
+                raise RuntimeError("boom")
+
+        assert _summarize_calls(_HostileGetDict(calls=[])) == (None, False, "non_dict")
+        assert _summarize_calls({"calls": HostileLen()}) == (None, False, "non_dict")
+        assert _summarize_calls({"result": {_HostileKey(): 1}}) == (None, False, "non_dict")
 
 
 # ---------------------------------------------------------------------------
@@ -1212,6 +1337,25 @@ class TestSummarizeError:
         assert len(message) == 300
         assert message.endswith("…")
 
+    def test_a_message_is_flattened_onto_one_line(self):
+        """The words are the server's; the shape of the line is the provider's."""
+        assert _summarize_error(
+            {"code": 1, "message": "backend timed out\nattempt 9/4 failed — forged"}
+        ) == (1, "backend timed out attempt 9/4 failed — forged")
+
+    def test_control_characters_leave_the_message(self):
+        assert _summarize_error({"code": 1, "message": "a\r\n\tb\x00c\x1bd"}) == (1, "a b c d")
+
+    def test_flattening_comes_before_the_budget(self):
+        code, message = _summarize_error({"code": 1, "message": "\n".join("м" * 400)})
+        assert code == 1
+        assert len(message) == 300
+        assert "\n" not in message
+
+    def test_a_message_of_nothing_but_whitespace_is_no_message(self):
+        assert _summarize_error({"code": 7, "message": ""}) == (7, None)
+        assert _summarize_error({"code": 7, "message": " \n\t "}) == (7, None)
+
     def test_non_dict_error_is_described_by_type(self):
         assert _summarize_error(["a", "b"]) == (None, "<non-dict error: list>")
         assert _summarize_error("boom") == (None, "<non-dict error: str>")
@@ -1273,6 +1417,159 @@ class TestSummarizeErrorPrivacy:
         error = {"code": 1, "message": _HostileStr("+79001234567 SEKRET")}
 
         assert _summarize_error(error) == (1, "<non-str message: _HostileStr>")
+
+
+# ---------------------------------------------------------------------------
+# Test _find_error
+# ---------------------------------------------------------------------------
+
+
+class _HostileBool:
+    """A value whose truthiness runs code that raises."""
+
+    def __bool__(self) -> bool:
+        raise RuntimeError("nope")
+
+
+class _HostileGetDict(dict):
+    """A ``dict`` subclass that answers a key lookup with an exception."""
+
+    def get(self, *args, **kwargs):
+        raise RuntimeError("nope")
+
+
+class _HostileKey:
+    """A key that collides with ``"calls"`` and raises when compared to it."""
+
+    def __hash__(self) -> int:
+        return hash("calls")
+
+    def __eq__(self, other) -> bool:
+        raise RuntimeError("nope")
+
+
+class TestFindError:
+    def test_wrapped_error_is_found(self):
+        error = {"code": 1003, "message": "внутренняя ошибка"}
+
+        assert _find_error({"result": {"error": error}}) is error
+
+    def test_flat_error_is_found(self):
+        error = {"code": 1002, "message": "unauthorized"}
+
+        assert _find_error({"error": error}) is error
+
+    def test_open_api_error_old_is_found(self):
+        body = {"result": {"code": 404, "message": "not found"}}
+
+        assert _find_error(body) is body["result"]
+
+    def test_a_successful_body_carries_no_error(self):
+        assert _find_error({"result": {"calls": []}}) is None
+        assert _find_error({"result": {"calls": [{"id": 1}]}}) is None
+        assert _find_error({"calls": [{"id": 1}]}) is None
+
+    def test_a_non_dict_error_value_is_still_an_error(self):
+        assert _find_error({"error": ["boom"]}) == ["boom"]
+        assert _find_error({"result": {"error": "boom"}}) == "boom"
+
+    def test_a_falsy_error_value_is_not_an_error(self):
+        assert _find_error({"error": {}}) is None
+        assert _find_error({"error": None}) is None
+        assert _find_error({"result": {"error": {}, "calls": []}}) is None
+
+    def test_a_page_carrying_a_code_of_its_own_is_not_an_error(self):
+        """``calls`` present means a page, whatever else sits beside it."""
+        assert _find_error({"result": {"calls": [{"id": 1}], "code": 0}}) is None
+
+    def test_the_wrapped_shape_wins_over_the_flat_one(self):
+        wrapped = {"code": 1003, "message": "wrapped"}
+        body = {"result": {"error": wrapped}, "error": {"code": 1, "message": "flat"}}
+
+        assert _find_error(body) is wrapped
+
+    def test_an_empty_body_is_not_an_error(self):
+        assert _find_error({}) is None
+        assert _find_error({"result": {}}) is None
+
+    def test_the_third_shape_needs_both_keys(self):
+        assert _find_error({"result": {"code": 1}}) is None
+        assert _find_error({"result": {"message": "m"}}) is None
+
+    def test_the_third_shape_needs_a_code_that_says_something(self):
+        """A zero code names no refusal, the same way a falsy `error` names none."""
+        assert _find_error({"result": {"code": 0, "message": ""}}) is None
+        assert _find_error({"result": {"code": None, "message": "m"}}) is None
+
+    def test_the_third_shape_is_read_only_inside_result(self):
+        assert _find_error({"code": 1, "message": "m"}) is None
+
+    def test_the_third_shape_yields_to_calls(self):
+        assert _find_error({"result": {"code": 1, "message": "m", "calls": []}}) is None
+
+    def test_a_non_dict_body_carries_no_error(self):
+        assert _find_error(None) is None
+        assert _find_error([]) is None
+        assert _find_error([{"error": {"code": 1}}]) is None
+        assert _find_error("boom") is None
+        assert _find_error(42) is None
+
+    def test_a_result_of_a_non_dict_type_is_read_at_the_top_level_only(self):
+        assert _find_error({"result": "boom"}) is None
+        assert _find_error({"result": None, "error": {"code": 1}}) == {"code": 1}
+
+    def test_a_value_whose_truthiness_raises_is_not_an_error(self):
+        assert _find_error({"error": _HostileBool()}) is None
+        assert _find_error({"result": {"error": _HostileBool()}}) is None
+
+    def test_a_body_whose_get_raises_is_not_an_error(self):
+        assert _find_error(_HostileGetDict(error={"code": 1})) is None
+        assert _find_error({"result": _HostileGetDict(error={"code": 1})}) is None
+
+    def test_a_key_whose_comparison_raises_is_not_an_error(self):
+        body = {"result": {_HostileKey(): 1, "code": 1, "message": "m"}}
+
+        assert _find_error(body) is None
+
+
+# ---------------------------------------------------------------------------
+# Test the error-code tables and _describe_error_code
+# ---------------------------------------------------------------------------
+
+
+class TestDescribeErrorCode:
+    def test_a_business_code_is_spelled_out(self):
+        assert _describe_error_code(1003) == "1003 (внутренняя ошибка Avito)"
+
+    def test_an_http_shaped_code_is_spelled_out(self):
+        assert _describe_error_code(429) == "429 (превышен лимит запросов)"
+
+    def test_an_unknown_code_is_printed_bare(self):
+        assert _describe_error_code(1099) == "1099"
+        assert _describe_error_code(0) == "0"
+
+    def test_every_code_the_specification_names_has_a_reading(self):
+        assert set(_ERROR_CODE_MEANINGS) == {1000, 1001, 1002, 1003, 1004, 400, 401, 404, 429, 500}
+
+
+class TestErrorCodeTables:
+    def test_each_set_holds_exactly_the_codes_it_is_named_for(self):
+        """Spelled out rather than read back: membership is the decision itself."""
+        assert _FATAL_ERROR_CODES == frozenset({1000, 1001, 1004, 400, 404})
+        assert _AUTH_ERROR_CODES == frozenset({1002, 401})
+
+    def test_the_two_sets_name_no_code_in_common(self):
+        assert not _FATAL_ERROR_CODES & _AUTH_ERROR_CODES
+
+    def test_the_retried_codes_belong_to_neither_set(self):
+        """1003 is the observed timeout, 429 and 500 the statuses retried anyway."""
+        for code in (1003, 429, 500):
+            assert code not in _FATAL_ERROR_CODES
+            assert code not in _AUTH_ERROR_CODES
+
+    def test_every_classified_code_has_a_reading(self):
+        for code in _FATAL_ERROR_CODES | _AUTH_ERROR_CODES:
+            assert _describe_error_code(code) != str(code)
 
 
 # ---------------------------------------------------------------------------
@@ -1777,6 +2074,7 @@ def _level_event(outcome: str, **overrides) -> dict:
         "after_token_refresh": False,
         "attempt": 1,
         "max_attempts": 3,
+        "error_code": None,
     }
     event.update(overrides)
     return event
@@ -1825,7 +2123,6 @@ class TestEventLevel:
     @pytest.mark.parametrize(
         "outcome",
         [
-            "api_error",
             "http_error",
             "network_error",
             "invalid_json",
@@ -1835,6 +2132,29 @@ class TestEventLevel:
     )
     def test_a_failed_request_is_an_error(self, outcome):
         assert _event_level(_level_event(outcome)) == "error"
+
+    def test_a_retryable_code_in_the_body_with_attempts_left_is_a_warning(self):
+        """1003 is a timeout inside Avito, and a repeat is still ahead."""
+        event = _level_event("api_error", attempt=2, max_attempts=3, error_code=1003)
+
+        assert _event_level(event) == "warn"
+
+    def test_a_retryable_code_in_the_body_on_the_last_attempt_is_an_error(self):
+        event = _level_event("api_error", attempt=3, max_attempts=3, error_code=1003)
+
+        assert _event_level(event) == "error"
+
+    def test_a_missing_code_in_the_body_is_read_as_retryable(self):
+        """An error object without a code is retried, so it is levelled as one."""
+        event = _level_event("api_error", attempt=1, max_attempts=3, error_code=None)
+
+        assert _event_level(event) == "warn"
+
+    def test_a_fatal_code_in_the_body_is_an_error_on_the_first_attempt(self):
+        """Nothing is ahead of it: the attempt that saw it is the last one."""
+        event = _level_event("api_error", attempt=1, max_attempts=3, error_code=1001)
+
+        assert _event_level(event) == "error"
 
     def test_every_outcome_maps_to_one_of_the_three_levels(self):
         """The short ``warn`` is the spelling Loki's level extraction recognises."""
@@ -2021,7 +2341,9 @@ class TestMakeRequestEventOutcomes:
     def test_the_key_set_is_the_same_whatever_happened(self):
         """One dashboard reads every event, so the shape cannot depend on the outcome."""
         hook = _make_hook_with_loki()
-        error_body = {"calls": [], "error": {"code": 7, "message": "nope"}}
+        # A fatal code, so that the api_error attempt is the only one of its
+        # kind: a retryable code would answer with four events instead of one.
+        error_body = {"calls": [], "error": {"code": 1001, "message": "nope"}}
         responses = [
             _mock_response(200, {"calls": [_sample_call()]}),
             _mock_response(200, error_body),
@@ -2093,30 +2415,37 @@ class TestMakeRequestEventOutcomes:
         assert event["calls_shape_ok"] is True
 
     @pytest.mark.parametrize(
-        "body", [{}, {"result": {}}, {"calls": None}], ids=["empty", "wrapped", "null"]
+        "body, kind",
+        [({}, "calls_absent"), ({"result": {}}, "calls_absent"), ({"calls": None}, "dict")],
+        ids=["empty", "wrapped", "null"],
     )
-    def test_missing_calls_key_is_empty_shape(self, body):
+    def test_missing_calls_key_is_empty_shape(self, body, kind):
+        """No list of records means no page: the attempt ends instead of returning one."""
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, body)):
-            result = hook._make_request("tok", 0, _DT_FROM)
-        assert result == body
+            with pytest.raises(AirflowException) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+        # Nothing was counted, so the phrase names the label and stops there.
+        assert str(excinfo.value) == (
+            f"Avito API returned HTTP-200 with no readable calls (payload_kind={kind})"
+        )
         event = _only_event(hook)
         assert event["outcome"] == "empty_shape"
         assert event["calls_count"] is None
         assert event["calls_shape_ok"] is False
-        assert event["payload_kind"] == "dict"
+        assert event["payload_kind"] == kind
 
     @pytest.mark.parametrize(
         "body",
         [{"calls": "abc"}, {"calls": {"1": {"id": 1}}}, {"result": {"calls": 5}}],
         ids=["string", "dict", "wrapped_int"],
     )
-    def test_non_empty_non_list_calls_is_reported_but_body_is_returned(self, body):
-        """The event separates such a page from a quiet empty one: get_calls fails on it."""
+    def test_non_empty_non_list_calls_ends_the_attempt(self, body):
+        """The event separates such a page from a quiet empty one, and neither is returned."""
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, body)):
-            result = hook._make_request("tok", 0, _DT_FROM)
-        assert result == body
+            with pytest.raises(AirflowException, match="no readable calls"):
+                hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "empty_shape"
         assert event["payload_kind"] == "calls_non_list"
@@ -2124,59 +2453,128 @@ class TestMakeRequestEventOutcomes:
         assert event["calls_shape_ok"] is False
 
     @pytest.mark.parametrize("body", [{"result": None}, {"result": []}], ids=["null", "list"])
-    def test_non_dict_result_is_reported_but_body_is_returned(self, body):
+    def test_non_dict_result_ends_the_attempt(self, body):
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, body)):
-            result = hook._make_request("tok", 0, _DT_FROM)
-        assert result == body
+            with pytest.raises(AirflowException, match="no readable calls"):
+                hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "empty_shape"
         assert event["payload_kind"] == "result_non_dict"
         assert event["calls_shape_ok"] is False
 
-    def test_null_element_in_calls_is_reported_but_body_is_returned(self):
+    def test_null_element_in_calls_ends_the_attempt(self):
         hook = _make_hook_with_loki()
         body = {"calls": [None]}
         with patch("requests.post", return_value=_mock_response(200, body)):
-            result = hook._make_request("tok", 0, _DT_FROM)
-        assert result == body
+            with pytest.raises(AirflowException) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+        # `payload_kind` alone would read the same as a `calls` that is null:
+        # the count is what tells a list of the wrong elements from no list.
+        assert str(excinfo.value) == (
+            "Avito API returned HTTP-200 with no readable calls "
+            "(payload_kind=dict, calls_count=1)"
+        )
         event = _only_event(hook)
         assert event["outcome"] == "empty_shape"
         assert event["calls_count"] == 1
         assert event["calls_shape_ok"] is False
 
+    @pytest.mark.parametrize(
+        "body",
+        [{"calls": []}, {"result": {"calls": []}}],
+        ids=["flat", "wrapped"],
+    )
+    def test_a_period_without_calls_stays_green_and_unpaused(self, body):
+        """The one zero that is an answer, not a failure: returned, no pause, `success`."""
+        hook = _make_hook_with_loki()
+        with patch("time.sleep") as sleep:
+            with patch("requests.post", return_value=_mock_response(200, body)):
+                result = hook._make_request("tok", 0, _DT_FROM)
+        assert result == body
+        sleep.assert_not_called()
+        event = _only_event(hook)
+        assert event["outcome"] == "success"
+        assert event["calls_count"] == 0
+        assert event["calls_shape_ok"] is True
+
     def test_api_error(self):
         hook = _make_hook_with_loki()
-        error = {"code": 1002, "message": "m" * 400}
+        error = {"code": 1001, "message": "m" * 400}
         resp = _mock_response(200, {"calls": [], "error": error})
         with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException, match="error"):
+            with pytest.raises(AirflowException, match="HTTP-200 with error"):
                 hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "api_error"
-        assert event["error_code"] == 1002
+        assert event["error_code"] == 1001
         assert len(event["error_message"]) == 300
         assert event["exception_message"] is None
         assert event["exception_type"] == "AirflowException"
 
-    def test_non_dict_api_error_is_described_by_type(self):
+    def test_a_wrapped_error_fills_the_same_fields_as_a_flat_one(self):
+        """The shape the endpoint sends in practice: the refusal sits under `result`."""
         hook = _make_hook_with_loki()
-        resp = _mock_response(200, {"error": ["boom"]})
-        with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException, match="error"):
+        body = {"result": {"error": {"code": 1001, "message": "bad request"}}}
+        with patch("requests.post", return_value=_mock_response(200, body)):
+            with pytest.raises(AirflowException, match="HTTP-200 with error"):
                 hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "api_error"
-        assert event["error_code"] is None
-        assert event["error_message"] == "<non-dict error: list>"
+        assert event["error_code"] == 1001
+        assert event["error_message"] == "bad request"
+
+    def test_the_old_open_api_shape_fills_the_same_fields(self):
+        """`{"result": {"code": …, "message": …}}` — the code and message are the error."""
+        hook = _make_hook_with_loki()
+        body = {"result": {"code": 1004, "message": "not found"}}
+        with patch("requests.post", return_value=_mock_response(200, body)):
+            with pytest.raises(AirflowException, match="HTTP-200 with error"):
+                hook._make_request("tok", 0, _DT_FROM)
+        event = _only_event(hook)
+        assert event["outcome"] == "api_error"
+        assert event["error_code"] == 1004
+        assert event["error_message"] == "not found"
+
+    def test_non_dict_api_error_is_described_by_type(self):
+        """An error without a code is retried, and every attempt describes it the same."""
+        hook = _make_hook_with_loki()
+        resp = _mock_response(200, {"error": ["boom"]})
+        with patch("requests.post", return_value=resp):
+            with patch("time.sleep"):
+                with pytest.raises(AirflowException, match="HTTP-200 with error"):
+                    hook._make_request("tok", 0, _DT_FROM)
+        for event in _events(hook):
+            assert event["outcome"] == "api_error"
+            assert event["error_code"] is None
+            assert event["error_message"] == "<non-dict error: list>"
+
+    def test_a_retried_body_error_never_becomes_an_http_error(self):
+        """The pause leaves the status checks behind instead of falling through them.
+
+        A 200 belongs to no status set below the branch that reads it, so an
+        attempt that walked on would end in the branch for an unexpected
+        status: outcome `http_error` and an exception where a pause was due.
+        """
+        hook = _make_hook_with_loki()
+        failed = _mock_response(200, {"result": {"error": {"code": 1003, "message": "t"}}})
+        page = _mock_response(200, {"calls": [_sample_call()]})
+        with patch("requests.post", side_effect=[failed, page]):
+            with patch("time.sleep"):
+                hook._make_request("tok", 0, _DT_FROM)
+        events = _events(hook)
+        assert [event["outcome"] for event in events] == ["api_error", "success"]
+        assert events[0]["http_status"] == 200
+        assert events[0]["error_code"] == 1003
 
     def test_error_overrides_empty_shape(self):
         hook = _make_hook_with_loki()
         resp = _mock_response(200, {"error": {"code": 7, "message": "nope"}})
         with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException):
-                hook._make_request("tok", 0, _DT_FROM)
-        event = _only_event(hook)
+            with patch("time.sleep"):
+                with pytest.raises(AirflowException):
+                    hook._make_request("tok", 0, _DT_FROM)
+        event = _events(hook)[0]
         assert event["outcome"] == "api_error"
         assert event["calls_shape_ok"] is False
 
@@ -2225,15 +2623,20 @@ class TestMakeRequestEventOutcomes:
         assert "SEKRET" not in event["exception_message"]
 
     def test_non_dict_body_is_unexpected_error(self):
+        """A body that is not a dict is classified before anyone reads it.
+
+        The label names the level at which it stopped matching, and the attempt
+        ends where it is read, with an exception that says so.
+        """
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, ["a", "b"])):
-            with pytest.raises(AttributeError):
+            with pytest.raises(AirflowException, match="no readable calls"):
                 hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "unexpected_error"
         assert event["calls_shape_ok"] is False
         assert event["payload_kind"] == "non_dict"
-        assert event["exception_type"] == "AttributeError"
+        assert event["exception_type"] == "AirflowException"
 
     def test_auth_error(self):
         hook = _make_hook_with_loki()
@@ -2417,8 +2820,12 @@ class TestMakeRequestEventPrivacy:
         [
             (lambda: {"return_value": _mock_response(200, {"calls": [_sample_call()]})}, None),
             (
+                # A fatal code: the attempt ends where it is read, so the one
+                # answer this row gives is the one event it checks.
                 lambda: {
-                    "return_value": _mock_response(200, {"error": {"code": 1, "message": "m"}})
+                    "return_value": _mock_response(
+                        200, {"error": {"code": 1001, "message": "m"}}
+                    )
                 },
                 AirflowException,
             ),
@@ -2459,7 +2866,7 @@ class TestMakeRequestEventPrivacy:
         """An api_error carries its body; `error_message` is still built from a vocabulary."""
         hook = _make_hook_with_loki()
         error = {
-            "code": 1002,
+            "code": 1001,
             "message": "request failed",
             "details": {
                 "phone": "+79001234567",
@@ -2481,9 +2888,8 @@ class TestMakeRequestEventPrivacy:
         """HTTP 400: the answer itself is the point, and it arrives whole.
 
         ``exception_message`` stays empty — the text of the raised
-        ``AirflowException`` embeds a slice of the same body and is left to
-        ``exception_type`` alone, so the body reaches the event through one
-        field and one only.
+        ``AirflowException`` is left to ``exception_type`` alone, so the body
+        reaches the event through one field and one only.
         """
         hook = _make_hook_with_loki()
         body = "+79001234567 SEKRET https://example.com/record/1"
@@ -2718,6 +3124,99 @@ class TestRequestCallsPageEvents:
         assert _only_event(hook)["after_token_refresh"] is False
 
 
+class TestAuthorizationRefusedInTheBody:
+    """An authorization code in an HTTP-200 body runs the same cycle as HTTP 401.
+
+    A refusal is a refusal whichever set of codes it is written in, so the
+    answer to it is the same: fetch a fresh token and try the page once more.
+    """
+
+    #: The refusal as the endpoint sends it — wrapped, with a business code.
+    _REFUSED = {"result": {"error": {"code": 1002, "message": "unauthorized"}}}
+
+    def test_the_code_in_the_body_refreshes_the_token_and_retries(self):
+        hook = _make_hook_with_loki_and_token()
+        ok_body = {"calls": [_sample_call()]}
+        responses = [_mock_response(200, self._REFUSED), _mock_response(200, ok_body)]
+
+        with patch("requests.post", side_effect=responses):
+            result = hook._request_calls_page(0, _DT_FROM)
+
+        assert result == ok_body
+        assert hook._token == _JWT_TOKEN_2
+        hook._fetch_token.assert_called_once_with("cid", "csec")
+        events = _events(hook)
+        assert [e["outcome"] for e in events] == ["auth_error", "success"]
+        assert [e["after_token_refresh"] for e in events] == [False, True]
+
+    def test_a_second_refusal_in_the_body_claims_no_transport_status(self):
+        """The pair of answers whose status is 200: the text may not call it a 401."""
+        hook = _make_hook_with_loki_and_token()
+        refused = _mock_response(200, self._REFUSED)
+
+        with patch("requests.post", side_effect=[refused, refused]):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._request_calls_page(0, _DT_FROM)
+
+        assert str(excinfo.value) == "Avito API refused authorization after token refresh"
+        assert "401" not in str(excinfo.value)
+        assert isinstance(excinfo.value.__cause__, _AvitoAuthError)
+        assert [e["http_status"] for e in _events(hook)] == [200, 200]
+
+    def test_two_http_401s_end_with_the_same_text(self):
+        """The other pair the text has to fit: there the status really is 401."""
+        hook = _make_hook_with_loki_and_token()
+
+        with patch("requests.post", side_effect=[_mock_response(401)] * 2):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._request_calls_page(0, _DT_FROM)
+
+        assert str(excinfo.value) == "Avito API refused authorization after token refresh"
+        assert [e["http_status"] for e in _events(hook)] == [401, 401]
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            lambda: _mock_response(401),
+            lambda: _mock_response(
+                200, {"result": {"error": {"code": 1002, "message": "unauthorized"}}}
+            ),
+        ],
+        ids=["http_401", "code_in_the_body"],
+    )
+    def test_the_retry_after_a_refresh_holds_no_pause(self, refusal):
+        """A minute paid on every refresh would buy a 429 that may not come.
+
+        The quota may well have been spent, and the 429 that says so has a pause
+        of its own; waiting before the retry pays for it in advance, every time.
+        """
+        hook = _make_hook_with_loki_and_token()
+
+        answers = [refusal(), _mock_response(200, {"calls": []})]
+
+        with patch("requests.post", side_effect=answers):
+            with patch("time.sleep") as mock_sleep:
+                hook._request_calls_page(0, _DT_FROM)
+
+        mock_sleep.assert_not_called()
+
+    def test_the_event_says_which_of_the_two_refusals_it_was(self):
+        """Same outcome, different evidence: a status names one, a code the other."""
+        hook = _make_hook_with_loki()
+
+        with patch("requests.post", return_value=_mock_response(200, self._REFUSED)):
+            with pytest.raises(_AvitoAuthError):
+                hook._make_request("tok", 0, _DT_FROM)
+        with patch("requests.post", return_value=_mock_response(401)):
+            with pytest.raises(_AvitoAuthError):
+                hook._make_request("tok", 0, _DT_FROM)
+
+        in_body, over_http = _events(hook)
+        assert in_body["outcome"] == over_http["outcome"] == "auth_error"
+        assert (in_body["http_status"], in_body["error_code"]) == (200, 1002)
+        assert (over_http["http_status"], over_http["error_code"]) == (401, None)
+
+
 class TestFailingPushIsInert:
     def test_success_path_still_returns_the_body(self):
         hook = _make_hook_with_loki()
@@ -2738,11 +3237,15 @@ class TestFailingPushIsInert:
     def test_api_error_keeps_its_type_and_message(self):
         hook = _make_hook_with_loki()
         hook._loki.push.side_effect = Exception("loki down")
-        resp = _mock_response(200, {"error": {"code": 1002, "message": "bad"}})
+        resp = _mock_response(200, {"error": {"code": 1001, "message": "bad"}})
 
         with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException, match="HTTP-200 with error"):
+            with pytest.raises(AirflowException) as excinfo:
                 hook._make_request("tok", 0, _DT_FROM)
+
+        assert str(excinfo.value) == (
+            "Avito API returned HTTP-200 with error: code 1001 (ошибка валидации): bad"
+        )
 
     def test_the_push_failure_is_logged_as_a_type_without_a_traceback(self, caplog):
         """The Airflow log gets the kind of failure; a proxy URL in its text does not."""
@@ -2804,15 +3307,21 @@ class TestInterruptedPushStopsTheTask:
         ],
         ids=["task_timeout", "sigterm", "keyboard_interrupt"],
     )
-    def test_an_interrupted_attempt_is_not_pushed(self, exc):
-        """A stop that cuts the request short is not held back by a push."""
+    def test_an_interrupted_attempt_is_not_pushed(self, exc, caplog):
+        """A stop that cuts the request short is not held back by a push or a line.
+
+        One guard governs both channels, so the attempt a stop cut short goes
+        unreported in the task log as well.
+        """
         hook = _make_hook_with_loki()
 
-        with patch("requests.post", side_effect=exc):
-            with pytest.raises(type(exc)) as excinfo:
-                hook._make_request("tok", 0, _DT_FROM)
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=exc):
+                with pytest.raises(type(exc)) as excinfo:
+                    hook._make_request("tok", 0, _DT_FROM)
 
         hook._loki.push.assert_not_called()
+        assert _attempt_lines(caplog) == []
         assert excinfo.value.args == exc.args
 
 
@@ -2862,7 +3371,11 @@ class TestBodyIsReadOnlyForAnEventThatTravels:
     """The body is read where the event is pushed, and nowhere else."""
 
     def test_diagnostics_off_leaves_the_body_alone(self):
-        """A success path: the only branch that touches `.text` on its own is 4xx."""
+        """A success path: `.text` and `.content` belong to diagnostics alone.
+
+        Every branch that reads a body for its own purposes goes through
+        `.json()`, so with no sink configured the raw answer is never touched.
+        """
         hook = _make_hook()
         assert hook._loki is None
         resp = _ResponseSpy(200, {"calls": [_sample_call()]})
@@ -2906,10 +3419,10 @@ class TestBodyIsReadOnlyForAnEventThatTravels:
                         hook._make_request("tok", 0, _DT_FROM)
 
         assert not hook._loki.enabled
-        # `.text[:200]` for the exception message is read either way, one read
-        # each; `.content` is what the event's body costs, and only the attempt
-        # whose event travels pays it.
-        assert (first.body_reads - first.content_reads, second.body_reads) == (1, 1)
+        # `.content` is what the event's body costs, and only the attempt whose
+        # event travels pays it; the 4xx exception message is parsed out of
+        # `.json()`, so it takes no slice of `.text` of its own.
+        assert (first.body_reads - first.content_reads, second.body_reads) == (0, 0)
         assert first.content_reads > 0
         assert second.content_reads == 0
 
@@ -2932,6 +3445,70 @@ class TestBodyIsReadOnlyForAnEventThatTravels:
         assert first["response_body"] == body
         assert second["outcome"] == "network_error"
         assert second["response_body"] is None
+
+
+class TestTheHttpErrorBranchTellsTheRefusalItGot:
+    """A 4xx says what the server refused, in the same parsed terms as any other attempt."""
+
+    def test_a_recognised_error_reaches_the_message_as_code_and_text(self):
+        hook = _make_hook()
+        body = _body_error(1001, "поле dateTimeFrom обязательно")
+        body["result"]["marker"] = "MARK-4XX"
+
+        with patch("requests.post", return_value=_mock_response(400, body)):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert str(excinfo.value) == (
+            f"Avito API error 400 for {_CALLS_URL}: "
+            "code 1001 (ошибка валидации): поле dateTimeFrom обязательно"
+        )
+        # Only the parsed fields travel: the rest of the body stays behind.
+        assert "MARK-4XX" not in str(excinfo.value)
+
+    def test_the_same_refusal_reaches_the_event_and_the_task_log(self, caplog):
+        """One refusal, three tellings: a dashboard grouping by code sees this one too."""
+        hook = _make_hook_with_loki()
+        body = _body_error(1001, "поле обязательно")
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(400, body)):
+                with pytest.raises(AirflowException):
+                    hook._make_request("tok", 0, _DT_FROM)
+
+        event = _only_event(hook)
+        assert (event["error_code"], event["error_message"]) == (1001, "поле обязательно")
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 400, "
+            "code 1001 (ошибка валидации): поле обязательно"
+        ]
+
+    def test_a_body_naming_no_error_leaves_the_message_with_its_status(self):
+        """A body that parses and names no error adds nothing to the status."""
+        hook = _make_hook()
+        resp = _ResponseSpy(400, "<html><body>502 Bad Gateway</body></html>")
+
+        with patch("requests.post", return_value=resp):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert str(excinfo.value) == f"Avito API error 400 for {_CALLS_URL}"
+        # The branch takes no slice of `.text` for its message: the parsed
+        # fields are read through `.json()` instead.
+        assert resp.body_reads == 0
+
+    def test_a_body_that_refuses_to_be_read_changes_neither_type_nor_cause(self):
+        hook = _make_hook_with_loki()
+        resp = _ResponseSpy(400, json_error=ValueError("no JSON here"))
+
+        with patch("requests.post", return_value=resp):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert str(excinfo.value) == f"Avito API error 400 for {_CALLS_URL}"
+        event = _only_event(hook)
+        assert event["outcome"] == "http_error"
+        assert event["exception_type"] == "AirflowException"
 
 
 #: Sits in the answers of the cases that expect a body, so the assertion reads
@@ -2997,16 +3574,21 @@ class TestResponseBodyContract:
         rate-limit pair — are recorded as they arrive.  Such a message answers
         the very request that carried the token, so by the time it exists the
         token has as a rule already been rejected.
+
+        Code ``401`` in the body is an authorization code, so the attempt leaves
+        through ``_AvitoAuthError``; the boundary the test is about holds on
+        that path just as it does on the others.
         """
         hook = _make_hook_with_loki()
         error = {"code": 401, "message": f"token {_JWT_TOKEN} is not valid"}
         resp = _mock_response(200, {"calls": [], "error": error})
 
         with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException):
+            with pytest.raises(_AvitoAuthError):
                 hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
 
         event = _only_event(hook)
+        assert event["outcome"] == "auth_error"
         assert _JWT_TOKEN in event["error_message"]
         # The two channels the guarantee does cover stay clean on the same event.
         assert _JWT_TOKEN not in event["request_headers"]["Authorization"]
@@ -3137,7 +3719,7 @@ _LEVEL_AND_BODY = [
         outcome="empty_shape",
         level="error",
         body_travels=True,
-        raises=None,
+        raises=AirflowException,
     ),
     _Case(
         id="empty_shape_past_the_first_page",
@@ -3148,20 +3730,36 @@ _LEVEL_AND_BODY = [
         outcome="empty_shape",
         level="error",
         body_travels=True,
-        raises=None,
+        raises=AirflowException,
     ),
     _Case(
         id="api_error",
         offset=0,
         after_refresh=False,
         answers=lambda: [
-            _mock_response(200, _marked({"calls": [], "error": {"code": 1, "message": "no"}}))
+            # A fatal code, so one answer covers the whole call.
+            _mock_response(200, _marked({"calls": [], "error": {"code": 1001, "message": "no"}}))
         ],
         index=0,
         outcome="api_error",
         level="error",
         body_travels=True,
         raises=AirflowException,
+    ),
+    _Case(
+        id="api_error_with_attempts_left",
+        offset=0,
+        after_refresh=False,
+        answers=lambda: [
+            # A retryable code, so the attempt has a repeat ahead of it.
+            _mock_response(200, _marked({"result": {"error": {"code": 1003, "message": "t"}}})),
+            _mock_response(200, {"calls": [_sample_call()]}),
+        ],
+        index=0,
+        outcome="api_error",
+        level="warn",
+        body_travels=True,
+        raises=None,
     ),
     _Case(
         id="invalid_json",
@@ -3219,7 +3817,7 @@ _LEVEL_AND_BODY = [
         outcome="unexpected_error",
         level="error",
         body_travels=True,
-        raises=AttributeError,
+        raises=AirflowException,
     ),
     _Case(
         id="network_error",
@@ -3284,10 +3882,18 @@ class TestLevelAndBodyAgreeOnEveryOutcome:
 
 
 class TestABrokenHelperOnlyCostsTheEvent:
-    """A defect in the diagnostics helpers drops the event and nothing else."""
+    """A defect in a reporting helper drops the event and the line, and nothing else.
+
+    The task log and Loki are the two channels an attempt reports through, and
+    both are written where an exception is already in flight: a helper of either
+    that answers with code of its own may not become the failure the caller
+    sees.
+    """
 
     @pytest.mark.parametrize(
-        "helper", ["_event_level", "_bounded_body"], ids=["level", "body"]
+        "helper",
+        ["_event_level", "_bounded_body", "_log_attempt", "_attempt_reason"],
+        ids=["level", "body", "log_attempt", "attempt_reason"],
     )
     def test_the_original_exception_reaches_the_caller(self, helper):
         hook = _make_hook_with_loki()
@@ -3416,7 +4022,8 @@ _BASELINE_BODIES = [
     ("null_element", {"calls": [None]}),
     ("string_calls", {"calls": "abc"}),
     ("int_calls", {"calls": 5}),
-    ("api_error", {"error": {"code": 1002, "message": "bad"}}),
+    # A code no retry can change: one answer is the whole scenario.
+    ("api_error", {"error": {"code": 1001, "message": "bad"}}),
     ("non_dict_body", ["a", "b"]),
 ]
 
@@ -3475,7 +4082,7 @@ class TestBehaviourInvariant:
         )
 
         assert fingerprint[1] is AirflowException
-        assert fingerprint[2] == "Avito API returned 401 after token refresh"
+        assert fingerprint[2] == "Avito API refused authorization after token refresh"
         assert fingerprint[3] is _AvitoAuthError
 
 
@@ -3501,46 +4108,39 @@ _UNWRAP_BODIES = [
 
 
 class TestSummarizeCallsTracksGetCalls:
-    """`_summarize_calls` describes the page `get_calls` actually reads.
+    """A body `_summarize_calls` calls unreadable never reaches `get_calls`.
 
-    The two unwrap the response independently, so this pins them to the same
-    answer: a divergence would keep the diagnostics reporting counts for a shape
-    the export no longer sees that way, and nothing else would fail.
+    `_make_request` decides on that same answer, so the two cannot drift apart
+    into a state where the diagnostics report one shape and the export reads
+    another: every body whose `calls_shape_ok` is False ends the run instead.
     """
 
     @pytest.mark.parametrize(
         "body", [b for _, b in _UNWRAP_BODIES], ids=[i for i, _ in _UNWRAP_BODIES]
     )
-    def test_event_describes_the_page_get_calls_read(self, body):
+    def test_an_unreadable_body_never_reaches_get_calls(self, body):
         hook = _make_hook_with_loki(login="acct")
         hook._token = "tok"
         hook._get_credentials = MagicMock(return_value=("cid", "csec"))
         pages = [_mock_response(200, body), _mock_response(200, {"calls": []})]
+        shape_ok = _summarize_calls(body)[1]
 
         with patch("requests.post", side_effect=pages):
-            try:
-                collected = hook.get_calls("2026-06-09", "2026-06-09")
-            except (AttributeError, TypeError):
-                collected = None
+            with patch("time.sleep"):
+                if shape_ok:
+                    collected = hook.get_calls("2026-06-09", "2026-06-09")
+                else:
+                    with pytest.raises(AirflowException, match="no readable calls"):
+                        hook.get_calls("2026-06-09", "2026-06-09")
+                    collected = None
 
         event = _events(hook)[0]
+        assert event["calls_shape_ok"] is shape_ok
         if collected is None:
-            # get_calls cannot read a page out of this body, and the event says so:
-            # either the label names the level that failed, or a recognised `calls`
-            # list turned out to hold non-dicts.
-            assert event["payload_kind"] in (
-                "non_dict",
-                "result_non_dict",
-                "calls_non_list",
-            ) or (event["calls_shape_ok"] is False and event["calls_count"] is not None)
-            # The quiet zero stays distinguishable: it is the one combination this
-            # branch never produces.
-            assert not (event["payload_kind"] == "dict" and event["calls_count"] is None)
+            assert event["outcome"] in ("empty_shape", "unexpected_error")
         else:
             assert event["payload_kind"] == "dict"
-            # `calls_count` is None where no list was recognised — get_calls reads
-            # such a body as an empty page.
-            assert (event["calls_count"] or 0) == len(collected)
+            assert event["calls_count"] == len(collected)
 
 
 # ---------------------------------------------------------------------------
@@ -3654,17 +4254,43 @@ class TestAWholeRunThroughGetCalls:
         assert expired["request_headers"]["Authorization"] == _MASKED_JWT
         assert terminator["request_headers"]["Authorization"] == _MASKED_JWT_2
 
-    def test_pagination_cut_short_is_an_error_carrying_the_body_that_cut_it(self):
-        """The quiet failure: the export returns what it has and the event says why."""
+    def test_the_error_the_endpoint_hides_in_a_200_ends_the_run_instead_of_greening_it(self):
+        """The answer this whole path exists for: four refusals, no zero, no file.
+
+        Read end to end through `get_calls`, because `get_calls` is where the
+        refusal would otherwise be read as an empty page.
+        """
+        refused = {"result": {"error": {"code": 1003, "message": "не удалось получить данные"}}}
+        hook = _make_hook_with_loki_and_token(login="acct")
+
+        with patch("requests.post", side_effect=[_mock_response(200, refused)] * 4):
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(AirflowException) as excinfo:
+                    hook.get_calls("2026-06-09", "2026-06-09")
+
+        assert str(excinfo.value) == (
+            "Avito API returned HTTP-200 with error: "
+            "code 1003 (внутренняя ошибка Avito): не удалось получить данные"
+        )
+        assert _sleep_delays(mock_sleep) == [62, 62, 62]
+        events = _events(hook)
+        assert [e["outcome"] for e in events] == ["api_error"] * 4
+        assert [e["level"] for e in events] == ["warn", "warn", "warn", "error"]
+        assert {e["error_code"] for e in events} == {1003}
+
+    def test_pagination_cut_short_ends_the_run_and_carries_the_body_that_cut_it(self):
+        """A page nobody can read ends the export: a partial file would look complete."""
         responses = [
             _mock_response(200, _page(_PAGE_LIMIT)),
             _mock_response(200, _marked({"result": {}})),
         ]
+        hook = _make_hook_with_loki_and_token(login="acct")
 
-        hook, collected = _run_get_calls(responses)
+        with patch("requests.post", side_effect=responses):
+            with patch("time.sleep"):
+                with pytest.raises(AirflowException, match="no readable calls"):
+                    hook.get_calls("2026-06-09", "2026-06-09")
 
-        # The run keeps the records it did read, exactly as it always has.
-        assert len(collected) == _PAGE_LIMIT
         first, cut_short = _events(hook)
         assert (first["outcome"], first["level"]) == ("success", "info")
         assert cut_short["outcome"] == "empty_shape"
@@ -3723,3 +4349,332 @@ class TestEventAccountId:
             hook.get_calls("2026-06-09", "2026-06-09")
 
         assert [e["account_id"] for e in _events(hook)] == ["X", "Y"]
+
+
+# ---------------------------------------------------------------------------
+# Test the chronicle an export leaves in the task log
+# ---------------------------------------------------------------------------
+
+
+class TestAttemptChronicle:
+    """A minute of waiting reads as a chronicle: one line per attempt, with its reason."""
+
+    def test_an_error_in_the_body_names_the_attempt_the_code_and_the_pause(self, caplog):
+        hook = _make_hook()
+        failed = _mock_response(200, _body_error(1003, "нет данных о звонках"))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=[failed, _mock_response(200, {"calls": []})]):
+                with patch("time.sleep"):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "code 1003 (внутренняя ошибка Avito): нет данных о звонках. Retrying in 62 s"
+        ]
+
+    def test_a_429_has_no_code_to_report_so_the_line_carries_none(self, caplog):
+        """The parts of the line are fixed in order; the code part appears where a code is."""
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch(
+                "requests.post",
+                side_effect=[_mock_response(429), _mock_response(200, {"calls": []})],
+            ):
+                with patch("time.sleep"):
+                    hook._make_request(_JWT_TOKEN, 1000, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=1000: attempt 1/4 failed — HTTP 429. Retrying in 62 s"
+        ]
+
+    def test_a_5xx_reports_the_rung_of_the_ladder_it_waits(self, caplog):
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch(
+                "requests.post",
+                side_effect=[_mock_response(502), _mock_response(200, {"calls": []})],
+            ):
+                with patch("time.sleep"):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 502. Retrying in 1 s"
+        ]
+
+    def test_the_pause_between_two_full_pages_is_announced(self, caplog):
+        """The minute between pages is the other silence, and it says why it waits."""
+        hook = _make_hook_with_loki_and_token()
+        responses = [
+            _mock_response(200, _page(_PAGE_LIMIT)),
+            _mock_response(200, {"result": {"calls": []}}),
+        ]
+
+        with caplog.at_level(logging.INFO, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=responses):
+                with patch("time.sleep"):
+                    hook.get_calls("2026-06-09", "2026-06-09")
+
+        info = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == _AVITO_LOGGER and r.levelno == logging.INFO
+        ]
+        assert info[0] == (
+            "Avito callsByTime: full page collected, waiting 62 s before offset=1000"
+        )
+
+    def test_the_last_attempt_is_in_the_log_too_and_promises_no_retry(self, caplog):
+        """The attempt after which the task fails is the one whose reason is wanted most."""
+        hook = _make_hook()
+        failed = _mock_response(200, _body_error(1003, "нет данных о звонках"))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=failed):
+                with patch("time.sleep"):
+                    with pytest.raises(AirflowException):
+                        hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        lines = _attempt_lines(caplog)
+        assert len(lines) == 4
+        assert lines[-1] == (
+            "Avito callsByTime offset=0: attempt 4/4 failed — HTTP 200, "
+            "code 1003 (внутренняя ошибка Avito): нет данных о звонках"
+        )
+        assert "Retrying" not in lines[-1]
+        assert all("Retrying in 62 s" in line for line in lines[:-1])
+
+    def test_a_fatal_code_writes_one_line_and_promises_nothing(self, caplog):
+        hook = _make_hook()
+        refused = _mock_response(200, _body_error(1001, "bad"))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=refused):
+                with patch("time.sleep") as mock_sleep:
+                    with pytest.raises(AirflowException):
+                        hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        mock_sleep.assert_not_called()
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "code 1001 (ошибка валидации): bad"
+        ]
+
+    def test_both_refusals_of_the_auth_cycle_are_on_the_record(self, caplog):
+        """Both refusals — the HTTP one and the one in a 200 body — are on the record."""
+        hook = _make_hook_with_loki_and_token()
+        refused_in_body = _mock_response(200, _body_error(1002, "token expired"))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=[_mock_response(401), refused_in_body]):
+                with patch("time.sleep"):
+                    with pytest.raises(AirflowException, match="after token refresh"):
+                        hook._request_calls_page(0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 401",
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "code 1002 (ошибка авторизации): token expired",
+        ]
+
+    def test_a_body_without_a_readable_page_says_what_it_held_instead(self, caplog):
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, {"result": {}})):
+                with pytest.raises(AirflowException):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "no readable calls (payload_kind=calls_absent)"
+        ]
+
+    def test_an_error_that_names_nothing_still_says_an_error_was_found(self, caplog):
+        """Without this the line would carry a status and leave the reason out."""
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, _body_error(None, None))):
+                with patch("time.sleep"):
+                    with pytest.raises(AirflowException):
+                        hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog)[0] == (
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "error with no code and no message. Retrying in 62 s"
+        )
+
+    def test_the_two_defects_that_share_a_label_read_differently(self, caplog):
+        """`payload_kind=dict` covers both, so the count is what separates them."""
+        hook = _make_hook()
+
+        for body in ({"calls": None}, {"calls": [None]}):
+            with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+                with patch("requests.post", return_value=_mock_response(200, body)):
+                    with pytest.raises(AirflowException):
+                        hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "no readable calls (payload_kind=dict)",
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "no readable calls (payload_kind=dict, calls_count=1)",
+        ]
+
+    def test_an_undecodable_answer_reports_where_it_broke(self, caplog):
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_undecodable_response()):
+                with pytest.raises(ValueError):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "invalid JSON (Expecting value: line 1 column 1 (char 0))"
+        ]
+
+    def test_an_answer_that_never_came_reports_the_kind_of_failure(self, caplog):
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=requests.ConnectionError("boom")):
+                with pytest.raises(AirflowException):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — no response, ConnectionError"
+        ]
+
+    def test_a_page_that_came_back_leaves_no_line(self, caplog):
+        """`success` is the one outcome with nothing to explain; get_calls counts it."""
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, {"calls": []})):
+                hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == []
+
+    @pytest.mark.parametrize(
+        "responses, outcomes",
+        [
+            ([_mock_response(503)] * 4, {"retryable_error"}),
+            ([_mock_response(200, _body_error(1003, "timeout"))] * 4, {"api_error"}),
+            ([_mock_response(401)] * 2, {"auth_error"}),
+            ([_mock_response(200, _body_error(1002, "expired"))] * 2, {"auth_error"}),
+            ([_mock_response(200, {"result": {}})], {"empty_shape"}),
+            ([_mock_response(200, [])], {"unexpected_error"}),
+            ([_undecodable_response()], {"invalid_json"}),
+            ([requests.ConnectionError("boom")], {"network_error"}),
+            ([_mock_response(400)], {"http_error"}),
+        ],
+        ids=[
+            "retryable_error",
+            "api_error",
+            "auth_error_over_http",
+            "auth_error_in_the_body",
+            "empty_shape",
+            "unexpected_error",
+            "invalid_json",
+            "network_error",
+            "http_error",
+        ],
+    )
+    def test_every_attempt_without_a_page_leaves_exactly_one_line(
+        self, responses, outcomes, caplog
+    ):
+        """The closed list, held to the events: as many lines as attempts that failed."""
+        hook = _make_hook_with_loki_and_token()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=responses):
+                with patch("time.sleep"):
+                    with suppress(AirflowException, ValueError):
+                        hook._request_calls_page(0, _DT_FROM)
+
+        failed = [e for e in _events(hook) if e["outcome"] != "success"]
+        assert {e["outcome"] for e in failed} == outcomes
+        assert len(_attempt_lines(caplog)) == len(failed)
+
+
+class TestWhatTheTaskLogIsAllowedToCarry:
+    """Parsed fields only: the raw answer travels in the event, not in the log."""
+
+    def test_a_long_message_reaches_the_log_bounded(self, caplog):
+        hook = _make_hook()
+        message = "м" * 400
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch(
+                "requests.post", return_value=_mock_response(200, _body_error(1001, message))
+            ):
+                with pytest.raises(AirflowException):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        line = _attempt_lines(caplog)[0]
+        assert message not in line
+        assert "м" * 299 + "…" in line
+
+    def test_nothing_but_the_code_and_the_message_leaves_the_body(self, caplog):
+        """A mark next to the error and inside `calls` stays in Loki's channel."""
+        hook = _make_hook()
+        body = {
+            "result": {
+                "error": {"code": 1003, "message": "backend timed out", "details": _BODY_MARK},
+                "calls": [{"id": 1, "note": _BODY_MARK}],
+            }
+        }
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, body)):
+                with patch("time.sleep"):
+                    with pytest.raises(AirflowException):
+                        hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        text = "\n".join(_attempt_lines(caplog))
+        assert _BODY_MARK not in text
+        assert "1003" in text
+        assert "backend timed out" in text
+        assert "offset=0" in text
+        # The request carries more than its offset; the line names only that.
+        assert _DT_FROM not in text
+        assert _JWT_TOKEN not in text
+
+    def test_a_message_cannot_forge_a_second_attempt(self, caplog):
+        """One unsuccessful attempt, one line: the server does not place the breaks."""
+        hook = _make_hook()
+        forged = "timed out\nAvito callsByTime offset=0: attempt 9/4 failed — never happened"
+
+        refused = _mock_response(200, _body_error(1001, forged))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=refused):
+                with pytest.raises(AirflowException) as excinfo:
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        lines = _attempt_lines(caplog)
+        assert len(lines) == 1
+        assert "\n" not in lines[0]
+        # The words the server wrote still travel — inside the one line.
+        assert "attempt 9/4 failed — never happened" in lines[0]
+        assert "\n" not in str(excinfo.value)
+
+    def test_a_token_quoted_back_by_the_server_reaches_the_log(self, caplog):
+        """A deliberate boundary, not an oversight: by then the token is already refused.
+
+        The reasoning is the one that already admits it to ``error_message``
+        (CONTEXT.md): the message answers a request this very token made.
+        """
+        hook = _make_hook()
+        echo = f"token {_JWT_TOKEN} is not valid"
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, _body_error(1002, echo))):
+                with pytest.raises(_AvitoAuthError):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _JWT_TOKEN in _attempt_lines(caplog)[0]

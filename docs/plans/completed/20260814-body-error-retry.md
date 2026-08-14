@@ -249,7 +249,7 @@ Loki, но её ответ теперь решает, продолжится л�
 |---|---|---|
 | `{"result": {"error": {…}}}` | `InternalError`, `OpenApiError` | в развёрнутом `result` есть truthy `error` |
 | `{"error": {…}}` | `CpaError` | на верхнем уровне есть truthy `error` |
-| `{"result": {"code": …, "message": …}}` | `OpenApiErrorOld` | в `result` **есть оба** ключа `code` и `message` и **нет** `calls` |
+| `{"result": {"code": …, "message": …}}` | `OpenApiErrorOld` | в `result` **есть оба** ключа `code` и `message`, `code` **truthy** и **нет** `calls` |
 
 Список закрытый: это ровно три формы, а не «все, что есть в спецификации».
 Порядок — сверху вниз по таблице: обёрнутая форма проверяется первой, потому что
@@ -267,6 +267,11 @@ Loki, но её ответ теперь решает, продолжится л�
 бы код нефатальным и потратил четыре попытки с паузами, а ветка непригодного
 тела стала бы недостижимой. Оба ключа обязательны, и это закрепляется тестами
 `_find_error({}) is None` и `_find_error({"result": {}}) is None`.
+
+По той же причине `code` должен быть truthy, а не просто присутствовать: `code:
+0` не называет отказа, на который кто-то может среагировать, и тело с ним — это
+тело без ошибки, а не ошибка без кода. Закрепляется тестом
+`_find_error({"result": {"code": 0, "message": ""}}) is None`.
 
 Третья форма ищется только в ключе `result`, не в теле-корне: `{"code": …,
 "message": …}` на верхнем уровне — это не описанная спецификацией форма, а
@@ -487,27 +492,27 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] добавить функцию модуля `_find_error(data: object) -> object | None` рядом
+- [x] добавить функцию модуля `_find_error(data: object) -> object | None` рядом
       с `_summarize_error`, с докстрокой, называющей все три формы, причину
       truthy-проверки и границу гарантии «не бросает»
-- [ ] реализовать поиск в порядке: `result.error` → `error` верхнего уровня →
+- [x] реализовать поиск в порядке: `result.error` → `error` верхнего уровня →
       `result.{code, message}`, где третья форма требует **оба** ключа и
       отсутствие `calls`
-- [ ] закрыть все обращения к телу одним `try`: `get` у подкласса словаря,
+- [x] закрыть все обращения к телу одним `try`: `get` у подкласса словаря,
       проверку ключа через `in` и приведение значения к истинности; отказ
       разбора даёт `None`
-- [ ] написать тесты класса `TestFindError`: обёрнутая форма, плоская форма,
+- [x] написать тесты класса `TestFindError`: обёрнутая форма, плоская форма,
       `OpenApiErrorOld`, отсутствие ошибки (`{"result":{"calls":[]}}`),
       не-словарное значение `error`, ложное срабатывание
       (`{"result":{"calls":[{"id":1}],"code":0}}` — не ошибка)
-- [ ] написать тесты границы третьей формы: `_find_error({}) is None`,
+- [x] написать тесты границы третьей формы: `_find_error({}) is None`,
       `_find_error({"result": {}}) is None`, `{"result": {"code": 1}}` без
       `message` — не ошибка, `{"code": 1, "message": "m"}` на верхнем уровне —
       не ошибка
-- [ ] написать тесты устойчивости: `None`, `[]`, строка, `{"error": HostileBool()}`
+- [x] написать тесты устойчивости: `None`, `[]`, строка, `{"error": HostileBool()}`
       с падающим `__bool__`, подкласс `dict` с падающим `get`, объект с падающим
       `__eq__` — ни один не приводит к исключению
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 2
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 2
 
 ### Task 2: Таблицы кодов и их расшифровка
 
@@ -515,20 +520,20 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] добавить `_FATAL_ERROR_CODES`, `_AUTH_ERROR_CODES` (`1002` и `401`),
+- [x] добавить `_FATAL_ERROR_CODES`, `_AUTH_ERROR_CODES` (`1002` и `401`),
       `_ERROR_CODE_MEANINGS` (все коды, названные спецификацией) с
       комментариями, называющими оба источника и причину, по которой `429`/`500`
       оставлены ретраящимися
-- [ ] добавить функцию `_describe_error_code(code: int) -> str`: `"1003
+- [x] добавить функцию `_describe_error_code(code: int) -> str`: `"1003
       (внутренняя ошибка Avito)"` для известного кода, `"1099"` для незнакомого;
       отсутствие кода — случай вызывающего, не функции
-- [ ] написать тесты класса `TestDescribeErrorCode`: известный бизнес-код,
+- [x] написать тесты класса `TestDescribeErrorCode`: известный бизнес-код,
       известный HTTP-подобный код, незнакомый код — не-целое значение сюда не
       приходит, `_summarize_error` отдаёт `int | None` (`avito.py:292`)
-- [ ] написать тест, утверждающий, что множества кодов не пересекаются, что
+- [x] написать тест, утверждающий, что множества кодов не пересекаются, что
       `1003` не входит ни в одно из них и что каждый код из обоих множеств имеет
       расшифровку
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 3
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 3
 
 ### Task 3: Распознавание ошибки — фатальные коды и путь авторизации
 
@@ -540,45 +545,53 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] заменить `error = data.get("error")` (`avito.py:887`) на вызов
+- [x] заменить `error = data.get("error")` (`avito.py:887`) на вызов
       `_find_error`; код из `_AUTH_ERROR_CODES` → `outcome="auth_error"` и
       `_AvitoAuthError`; остальные → `outcome="api_error"` и `AirflowException`
-- [ ] решать по локальному значению: `code, message = _summarize_error(error)`,
+- [x] решать по локальному значению: `code, message = _summarize_error(error)`,
       событие получает копию — поток управления не читает `event[...]`
-- [ ] заменить текст исключения второго подряд отказа (`avito.py:1066-1068`) на
+- [x] заменить текст исключения второго подряд отказа (`avito.py:1066-1068`) на
       формулировку, не называющую транспортный статус, сохранив подстроку
       `after token refresh`
-- [ ] обновить докстроку `_request_calls_page` (`avito.py:1044-1055`): auth-цикл
+- [x] обновить докстроку `_request_calls_page` (`avito.py:1044-1055`): auth-цикл
       запускает не только `HTTP 401`, но и код авторизации в теле
-- [ ] переписать `TestMakeRequestRetry.test_embedded_error_raises` (`:227`):
+- [x] переписать `TestMakeRequestRetry.test_embedded_error_raises` (`:227`):
       `1001` — падение сразу
-- [ ] обновить `test_api_error` (`:2148`) — взять фатальный код вместо `1002`
-- [ ] обновить `TestMakeRequestEventPrivacy.test_the_body_travels_while_the_summary_stays_a_summary`
+- [x] обновить `test_api_error` (`:2148`) — взять фатальный код вместо `1002`
+- [x] обновить `TestMakeRequestEventPrivacy.test_the_body_travels_while_the_summary_stays_a_summary`
       (`:2458`) — код `1002` уходит в auth-ветку
-- [ ] обновить `TestFailingPushIsInert.test_api_error_keeps_its_type_and_message`
+- [x] обновить `TestFailingPushIsInert.test_api_error_keeps_its_type_and_message`
       (`:2738`): взять фатальный код, чтобы исключение осталось
       `AirflowException`, и назвать ожидаемый текст — тест существует ради
       утверждения «api_error сохраняет тип и текст при сбое push»
-- [ ] обновить `TestResponseBodyContract.test_a_token_quoted_back_in_the_api_error_reaches_error_message`
+- [x] обновить `TestResponseBodyContract.test_a_token_quoted_back_in_the_api_error_reaches_error_message`
       (`:2993`) — код `401` уходит в auth-ветку, тип исключения меняется, а
       проверяемая граница (`error_message` несёт токен, `response_body` — нет)
       сохраняется
-- [ ] обновить `TestBehaviourInvariant.test_a_second_401_reaches_the_caller_with_its_cause`
+- [x] обновить `TestBehaviourInvariant.test_a_second_401_reaches_the_caller_with_its_cause`
       (`:3478`) — сравнение текста целиком
-- [ ] обновить строку `("api_error", {"error": {"code": 1002, …}})` в
+- [x] обновить строку `("api_error", {"error": {"code": 1002, …}})` в
       `_BASELINE_BODIES` (`:3419`): auth-цикл делает второй запрос, поэтому нужен
       либо фатальный код с одним ответом, либо два ответа и `attempts=2`
-- [ ] написать тесты обёрнутой ошибки: `{"result":{"error":{"code":1001,…}}}` и
+- [x] написать тесты обёрнутой ошибки: `{"result":{"error":{"code":1001,…}}}` и
       форма `OpenApiErrorOld` заполняют `error_code`/`error_message` в событии
-- [ ] написать тесты auth-пути на уровне `_request_calls_page`: `1002` в теле
+- [x] написать тесты auth-пути на уровне `_request_calls_page`: `1002` в теле
       обновляет токен и повторяет запрос; второй `1002` даёт `AirflowException`
       с текстом, не утверждающим `HTTP 401`; парный сценарий `HTTP 401 → HTTP
       401` тоже не противоречит фактическому статусу
-- [ ] написать тест политики повтора: после обновления токена запрос уходит без
+- [x] написать тест политики повтора: после обновления токена запрос уходит без
       вызова `time.sleep` — ни при `HTTP 401`, ни при коде `1002` в теле
-- [ ] написать тест, что `1002` в теле даёт событие с `http_status=200` и
+- [x] написать тест, что `1002` в теле даёт событие с `http_status=200` и
       `error_code=1002`, а `HTTP 401` — с `http_status=401` и `error_code=None`
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 4
+- [x] ⚠️ **не-словарное тело перестало ронять попытку раньше срока.**
+      `data.get("error")` бросал на нём `AttributeError`, а `_find_error` не
+      бросает по контракту, поэтому до задачи 5 `_make_request` отдаёт такое тело
+      вызывающему, а падает на нём `get_calls` — сквозное поведение прогона то
+      же, красным он остаётся. Приведены к этому положению
+      `test_non_dict_body_is_unexpected_error` и строка `unexpected_error` в
+      `_LEVEL_AND_BODY` (`raises`); задача 5 переносит падение обратно в
+      `_make_request`, уже как `AirflowException`
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 4
 
 ### Task 4: Транзиентные ретраи по коду ошибки
 
@@ -586,33 +599,33 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] развести нефатальные коды: фатальный → `AirflowException` без пауз;
+- [x] развести нефатальные коды: фатальный → `AirflowException` без пауз;
       остальное → `retry_delay = _RATE_LIMIT_DELAY` при оставшихся попытках либо
       `AirflowException` на последней
-- [ ] закрыть цепочку статусов так, чтобы путь с назначенной паузой не
+- [x] закрыть цепочку статусов так, чтобы путь с назначенной паузой не
       проваливался в ветку `http_error` (см. «Требование к структуре»), и
       объяснить выбранный способ комментарием
-- [ ] обновить докстроку `_make_request`: три вопроса к телу, деление кодов,
+- [x] обновить докстроку `_make_request`: три вопроса к телу, деление кодов,
       причина паузы в 62 с именно для `HTTP 200`
-- [ ] обновить `test_the_key_set_is_the_same_whatever_happened` (`:2021`): код
+- [x] обновить `test_the_key_set_is_the_same_whatever_happened` (`:2021`): код
       `7` теперь ретраится, а `side_effect` даёт три ответа — нужен фатальный
       код либо полная последовательность с `patch("time.sleep")`
-- [ ] обновить `test_non_dict_api_error_is_described_by_type` (`:2162`):
+- [x] обновить `test_non_dict_api_error_is_described_by_type` (`:2162`):
       `{"error": ["boom"]}` даёт `code=None` → ретрай; нужен `patch("time.sleep")`
       и чтение событий через `_events`, а не `_only_event`
-- [ ] обновить `test_error_overrides_empty_shape` (`:2173`): код `7` ретраится
-- [ ] обновить `TestMakeRequestEventPrivacy.test_the_authorization_header_carries_a_mask_whatever_the_outcome`
+- [x] обновить `test_error_overrides_empty_shape` (`:2173`): код `7` ретраится
+- [x] обновить `TestMakeRequestEventPrivacy.test_the_authorization_header_carries_a_mask_whatever_the_outcome`
       (`:2421`, строка с `{"code": 1, "message": "m"}`) — код `1` ретраится
-- [ ] обновить строку `api_error` в таблице `_LEVEL_AND_BODY` (`:3153`): код `1`
+- [x] обновить строку `api_error` в таблице `_LEVEL_AND_BODY` (`:3153`): код `1`
       ретраится — нужен второй ответ либо фатальный код
-- [ ] написать тесты ретраев с `patch("time.sleep")`: `1003` четыре раза →
+- [x] написать тесты ретраев с `patch("time.sleep")`: `1003` четыре раза →
       `AirflowException` и ровно три паузы, каждая `62`; `1003` затем успешная
       страница → тело возвращается, ровно одна пауза `62`
-- [ ] написать тест структурной ловушки: в сценарии «`1003` → успех»
+- [x] написать тест структурной ловушки: в сценарии «`1003` → успех»
       последовательность исходов событий равна `["api_error", "success"]`, а
       `http_status` первого события — `200`
-- [ ] написать тест, что фатальный код не вызывает `time.sleep` ни разу
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 5
+- [x] написать тест, что фатальный код не вызывает `time.sleep` ни разу
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 5
 
 ### Task 5: Непригодное тело роняет таск
 
@@ -625,50 +638,51 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] в `_summarize_calls` различить отсутствие ключа `calls` и его ложное
+- [x] в `_summarize_calls` различить отсутствие ключа `calls` и его ложное
       значение: первое даёт `"calls_absent"`, второе остаётся `"dict"`
-- [ ] вернуть признак пригодности вызывающему: `_classify_ok_body` отдаёт
+- [x] вернуть признак пригодности вызывающему: `_classify_ok_body` отдаёт
       `calls_shape_ok`, и ветка непригодного тела читает это значение, а не
       `event[...]`
-- [ ] добавить ветку непригодного тела: при `calls_shape_ok is not True` —
+- [x] добавить ветку непригодного тела: при `calls_shape_ok is not True` —
       `AirflowException` с текстом, называющим `payload_kind`
-- [ ] обновить формулировки, ставшие ложными: докстроки `_summarize_calls`
+- [x] обновить формулировки, ставшие ложными: докстроки `_summarize_calls`
       (`avito.py:241,245`), `_reads_as_empty_page` (`avito.py:226-237`),
       `_classify_ok_body` (`avito.py:566-571`) и заголовочный комментарий
       `tests/test_hook.py:998`
-- [ ] обновить `TestSummarizeCalls.test_missing_calls_key` (`:1009`):
+- [x] обновить `TestSummarizeCalls.test_missing_calls_key` (`:1009`):
       `{"result": {}}` и `{}` теперь дают `"calls_absent"`
-- [ ] обновить `TestSummarizeCalls.test_payload_kind_is_a_bounded_label`
+- [x] обновить `TestSummarizeCalls.test_payload_kind_is_a_bounded_label`
       (`:1046`): допустимых меток стало пять
-- [ ] обновить имя и докстроку `test_empty_calls_value_reads_as_an_empty_page`
+- [x] обновить имя и докстроку `test_empty_calls_value_reads_as_an_empty_page`
       (`:1013`): такое тело до `get_calls` больше не доходит
-- [ ] добавить тест, разделяющий `{"calls": None}` (`"dict"`) и `{}`
+- [x] добавить тест, разделяющий `{"calls": None}` (`"dict"`) и `{}`
       (`"calls_absent"`)
-- [ ] обновить `test_missing_calls_key_is_empty_shape` (`:2098`): все три тела
+- [x] обновить `test_missing_calls_key_is_empty_shape` (`:2098`): все три тела
       дают `AirflowException` и `outcome="empty_shape"`, при этом `payload_kind`
       различается — `"calls_absent"` для `{}` и `{"result": {}}`, `"dict"` для
       `{"calls": None}`
-- [ ] обновить `test_non_empty_non_list_calls_is_reported_but_body_is_returned`
+- [x] обновить `test_non_empty_non_list_calls_is_reported_but_body_is_returned`
       (`:2114`), `test_non_dict_result_is_reported_but_body_is_returned`
       (`:2127`), `test_null_element_in_calls_is_reported_but_body_is_returned`
       (`:2137`) — теперь `AirflowException`, `payload_kind` прежний
-- [ ] обновить `test_non_dict_body_is_unexpected_error` (`:2227`): вместо
-      `AttributeError` теперь `AirflowException` — меняется и ожидание
-      `event["exception_type"]` (`:2236`); `outcome` остаётся `"unexpected_error"`
-- [ ] обновить строки `empty_shape_on_the_first_page` (`:3131`),
+- [x] обновить `test_non_dict_body_is_unexpected_error` (`:2227`): тело больше не
+      возвращается вызывающему, попытка падает с `AirflowException` — вернуть в
+      тест ожидание исключения и `event["exception_type"]`; `outcome` остаётся
+      `"unexpected_error"`
+- [x] обновить строки `empty_shape_on_the_first_page` (`:3131`),
       `empty_shape_past_the_first_page` (`:3142`) и `unexpected_error` (`:3213`)
       в таблице `_LEVEL_AND_BODY`: поле `raises` перестаёт быть `None` /
       `AttributeError`
-- [ ] переписать `TestSummarizeCallsTracksGetCalls` (`:3503`): класс проверял
+- [x] переписать `TestSummarizeCallsTracksGetCalls` (`:3503`): класс проверял
       согласие двух разборов на `_UNWRAP_BODIES` (`:3482`), теперь проверяет, что
       тело с `calls_shape_ok is False` до `get_calls` не доходит; обновить
       докстроку класса и ожидание `payload_kind` в else-ветке (`:3540`)
-- [ ] переписать `test_pagination_cut_short_is_an_error_carrying_the_body_that_cut_it`
+- [x] переписать `test_pagination_cut_short_is_an_error_carrying_the_body_that_cut_it`
       (`:3657`): оборванная пагинация больше не отдаёт частичный результат —
       прогон падает, событие по-прежнему несёт тело
-- [ ] написать тест, что `{"result":{"calls":[]}}` возвращается без пауз и с
+- [x] написать тест, что `{"result":{"calls":[]}}` возвращается без пауз и с
       `outcome="success"` — зелёный ноль сохраняется
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 6
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 6
 
 ### Task 6: Уровень события для `api_error`
 
@@ -676,20 +690,21 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] в `_event_level` добавить правило для `api_error`: `"warn"` при
+- [x] в `_event_level` добавить правило для `api_error`: `"warn"` при
       оставшихся попытках и не-фатальном коде, иначе `"error"`
-- [ ] обновить докстроку `_event_level`: строка про ошибку в теле и про то, что
+- [x] обновить докстроку `_event_level`: строка про ошибку в теле и про то, что
       уровень остаётся содержательной политикой (`CONTEXT.md:151-158`)
-- [ ] дополнить фикстуру `_level_event` (`:1771`) ключом `error_code`
-- [ ] вынести `"api_error"` из параметризации
+- [x] дополнить фикстуру `_level_event` (`:1771`) ключом `error_code`
+- [x] вынести `"api_error"` из параметризации
       `test_a_failed_request_is_an_error` (`:1836`) в отдельные тесты:
       ретраящийся код с оставшимися попытками — `warn`; он же на последней
       попытке — `error`; фатальный код на первой попытке — `error`
-- [ ] проверить, что `test_every_outcome_maps_to_one_of_the_three_levels`
+      (плюс тест на отсутствующий код — он ретраится, значит `warn`)
+- [x] проверить, что `test_every_outcome_maps_to_one_of_the_three_levels`
       (`:1839`) по-прежнему проходит
-- [ ] проверить строку `api_error` в `_LEVEL_AND_BODY` (`:3153`) на согласие с
-      новым уровнем
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 7
+- [x] проверить строку `api_error` в `_LEVEL_AND_BODY` (`:3153`) на согласие с
+      новым уровнем — код `1001` фатальный, уровень остаётся `error`
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 7
 
 ### Task 7: Хроника попыток в логе таска
 
@@ -697,35 +712,36 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] добавить в `_make_request` одну строку `log.warning` на каждую неудачную
+- [x] добавить в `_make_request` одну строку `log.warning` на каждую неудачную
       попытку — включая последнюю: `offset`, номер попытки из числа,
       HTTP-статус, код с расшифровкой там, где код есть, сообщение сервера, и
       хвост `Retrying in N s` только тогда, когда пауза действительно будет
-- [ ] покрыть строкой все исходы закрытого списка: `retryable_error`,
-      `api_error`, `auth_error`, `empty_shape`, `unexpected_error`,
-      `invalid_json`, `network_error` — без строки остаётся только `success`
-- [ ] привести тексты финальных исключений к тому же составу — код с
+- [x] покрыть строкой все исходы закрытого списка: `retryable_error`,
+      `api_error`, `auth_error`, `http_error`, `empty_shape`,
+      `unexpected_error`, `invalid_json`, `network_error` — без строки остаётся
+      только `success`
+- [x] привести тексты финальных исключений к тому же составу — код с
       расшифровкой и сообщение сервера
-- [ ] добавить `log.info` перед паузой между полными страницами в `get_calls`
+- [x] добавить `log.info` перед паузой между полными страницами в `get_calls`
       (`avito.py:1125`)
-- [ ] написать `caplog`-тесты по одному на вид строки: ретрай при ошибке в теле
+- [x] написать `caplog`-тесты по одному на вид строки: ретрай при ошибке в теле
       (номер попытки, код, расшифровка), ретрай при `429` (кода нет — строка без
       части про код), ретрай при `5xx`, пауза между страницами
-- [ ] написать `caplog`-тест финальной попытки: строка есть, код и сообщение в
+- [x] написать `caplog`-тест финальной попытки: строка есть, код и сообщение в
       ней есть, слова `Retrying` нет
-- [ ] написать `caplog`-тест фатального кода: строка одна и без `Retrying`
-- [ ] написать `caplog`-тесты остальных исходов списка: `auth_error` на обоих
+- [x] написать `caplog`-тест фатального кода: строка одна и без `Retrying`
+- [x] написать `caplog`-тесты остальных исходов списка: `auth_error` на обоих
       путях (`HTTP 401` и код в теле), непригодное тело, `invalid_json`,
       `network_error`
-- [ ] написать тест обрезки: `message` длиной 400 символов приходит в лог
+- [x] написать тест обрезки: `message` длиной 400 символов приходит в лог
       обрезанным до 300
-- [ ] написать тест границы канала: маркер, положенный в `error.details` и в
+- [x] написать тест границы канала: маркер, положенный в `error.details` и в
       `calls`, не появляется в `caplog.text`, тогда как `code`, `message` и
       `offset` там есть
-- [ ] написать тест принятой границы по токену: токен, вписанный сервером в
+- [x] написать тест принятой границы по токену: токен, вписанный сервером в
       `error.message`, доходит до лога — фиксируется как решение, а не как
       недосмотр
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 8
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 8
 
 ### Task 8: Разбор тела в ветке `http_error`
 
@@ -733,46 +749,56 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] заменить в исключении ветки `http_error` (`avito.py:917-920`) срез
+- [x] заменить в исключении ветки `http_error` (`avito.py:917-920`) срез
       `resp.text[:200]` на разбор тем же `_find_error`; при неразбираемом теле в
       сообщение идёт только HTTP-статус
-- [ ] сохранить начало текста — `Avito API error {status} for {url}`: по нему
+- [x] сохранить начало текста — `Avito API error {status} for {url}`: по нему
       ищет `tests/test_hook.py:3330` (`match="Avito API error 400"`)
-- [ ] обернуть разбор так, чтобы ни отказ `json()`, ни отказ `_find_error` не
+- [x] обернуть разбор так, чтобы ни отказ `json()`, ни отказ `_find_error` не
       меняли тип и причину исходного `AirflowException`
-- [ ] обновить докстроку `_record_exception` (`avito.py:585-599`): она
+- [x] обновить докстроку `_record_exception` (`avito.py:585-599`): она
       утверждает, что тексты исключений несут объект `error` целиком и срез тела
-- [ ] переписать контракт чтения тела в `TestBodyIsReadOnlyForAnEventThatTravels`
+- [x] переписать контракт чтения тела в `TestBodyIsReadOnlyForAnEventThatTravels`
       (`:2860`): счётчики `_ResponseSpy` не видят `json()`, поэтому утверждение
       `:2889` о `body_reads` и докстрока `:2865` («the only branch that touches
       `.text` on its own is 4xx») приводятся к новому положению дел
-- [ ] написать тесты: `400` с распознанным `error` (код и расшифровка в
+- [x] написать тесты: `400` с распознанным `error` (код и расшифровка в
       сообщении), `400` с HTML-телом (только статус), `400` с телом, чей
       `json()` бросает (только статус, тип исключения прежний)
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 9
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 9
 
 ### Task 9: Приёмочный гейт
 
 Своих тестов не пишет: каждый критерий доказывается тестом, написанным раньше, и
 здесь проверяется, что доказательство существует и проходит.
 
-- [ ] тело `{"result":{"error":{"code":1003,…}}}` четыре раза подряд роняет таск
+- [x] тело `{"result":{"error":{"code":1003,…}}}` четыре раза подряд роняет таск
       и не даёт зелёного нуля — тест ретраев из Task 4
-- [ ] тело `{"result":{"calls":[]}}` даёт зелёный таск и ноль звонков —
+      (`TestMakeRequestRetry::test_a_transient_code_is_retried_until_the_attempts_run_out`)
+- [x] тело `{"result":{"calls":[]}}` даёт зелёный таск и ноль звонков —
       тест зелёного нуля из Task 5
-- [ ] ошибка с фатальным кодом роняет таск без единой паузы — тесты из Task 4
-- [ ] `1002` в теле проходит через обновление токена без паузы, а текст второго
+      (`TestMakeRequestEventOutcomes::test_a_period_without_calls_stays_green_and_unpaused`)
+- [x] ошибка с фатальным кодом роняет таск без единой паузы — тесты из Task 4
+      (`TestMakeRequestRetry::test_a_fatal_code_costs_no_pause_at_all`, по коду на каждый
+      элемент `_FATAL_ERROR_CODES`)
+- [x] `1002` в теле проходит через обновление токена без паузы, а текст второго
       отказа не утверждает `HTTP 401` — тесты из Task 3
-- [ ] ретрай ошибки в теле не проваливается в ветку `http_error` — тест
+      (`TestAuthorizationRefusedInTheBody`: `test_the_retry_after_a_refresh_holds_no_pause`,
+      `test_a_second_refusal_in_the_body_claims_no_transport_status`)
+- [x] ретрай ошибки в теле не проваливается в ветку `http_error` — тест
       структурной ловушки из Task 4
-- [ ] каждый исход из закрытого списка Task 7 виден в логе таска отдельной
-      строкой, финальная — без `Retrying` — тесты из Task 7
-- [ ] в логе таска нет ничего из тела ответа, кроме `code` и `message`, и ничего
+      (`TestMakeRequestEventOutcomes::test_a_retried_body_error_never_becomes_an_http_error`)
+- [x] каждый исход из закрытого списка Task 7 виден в логе таска отдельной
+      строкой, финальная — без `Retrying` — тесты из Task 7 (`TestAttemptChronicle`,
+      в том числе `test_every_attempt_without_a_page_leaves_exactly_one_line`
+      и `test_the_last_attempt_is_in_the_log_too_and_promises_no_retry`)
+- [x] в логе таска нет ничего из тела ответа, кроме `code` и `message`, и ничего
       из тела запроса, кроме `offset` — тест границы канала из Task 7
-- [ ] схема события Loki осталась версии 2, набор ключей не изменился —
-      `test_event_carries_the_full_schema_key_set` (`:2014`) и
-      `test_the_key_set_is_the_same_whatever_happened` (`:2021`)
-- [ ] запустить полный набор: `.venv/bin/pytest -q`
+      (`TestWhatTheTaskLogIsAllowedToCarry::test_nothing_but_the_code_and_the_message_leaves_the_body`)
+- [x] схема события Loki осталась версии 2, набор ключей не изменился —
+      `test_event_carries_the_full_schema_key_set` и
+      `test_the_key_set_is_the_same_whatever_happened`
+- [x] запустить полный набор: `.venv/bin/pytest -q` — 505 passed
 
 ### Task 10: [Final] Документация
 
@@ -785,50 +811,51 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `README_RU.md`
 - Modify: `CHANGELOG.md`
 
-- [ ] `CONTEXT.md:40-41` — дополнить абзац «Scope of the promise»: `error` живёт
+- [x] `CONTEXT.md:40-41` — дополнить абзац «Scope of the promise»: `error` живёт
       в тех же двух обёртках, что и `calls`, плюс третья форма `OpenApiErrorOld`
-- [ ] `CONTEXT.md` — описать деление кодов на фатальные, авторизационные и
+- [x] `CONTEXT.md` — описать деление кодов на фатальные, авторизационные и
       ретраящиеся, и почему незнакомый код считается транзиентным
-- [ ] `CONTEXT.md:74-87` — раздел `_request_calls_page`: auth-цикл запускает и
+- [x] `CONTEXT.md:74-87` — раздел `_request_calls_page`: auth-цикл запускает и
       код авторизации в теле; повтор после обновления токена паузы не держит;
       текст исключения второго отказа изменён
-- [ ] `CONTEXT.md:127` — утверждение «the 4xx branch reads `resp.text[:200]` for
+- [x] `CONTEXT.md:127` — утверждение «the 4xx branch reads `resp.text[:200]` for
       the exception message either way» отменяется Task 8
-- [ ] `CONTEXT.md:144-149` и `:192` — классификация тела перестала быть чисто
+- [x] `CONTEXT.md:144-149` и `:192` — классификация тела перестала быть чисто
       наблюдательной: её ответ решает, продолжится ли экспорт
-- [ ] `CONTEXT.md:151-158` — дополнить описание уровней строкой про `api_error`
-- [ ] `CONTEXT.md:165-169` — граница по токену теперь распространяется и на лог
+- [x] `CONTEXT.md:151-158` — дополнить описание уровней строкой про `api_error`
+- [x] `CONTEXT.md:165-169` — граница по токену теперь распространяется и на лог
       таска, с тем же обоснованием
-- [ ] `CONTEXT.md:171-174` — тексты исключений больше не несут объект `error`
+- [x] `CONTEXT.md:171-174` — тексты исключений больше не несут объект `error`
       целиком и срез тела
-- [ ] `CONTEXT.md:189` — обновить строку `_request_calls_page` в таблице
+- [x] `CONTEXT.md:189` — обновить строку `_request_calls_page` в таблице
       политик: бюджет сна 372 с на страницу, полное время в предельном случае
       превышает десять минут
-- [ ] `README.md` и `README_RU.md`, таблица `outcome`: строка `empty_shape`
+- [x] `README.md` и `README_RU.md`, таблица `outcome`: строка `empty_shape`
       (`:235`) больше не покрывает «тихую» половину, строка `api_error` (`:236`)
       получает деление кодов и ретраи
-- [ ] `README.md` и `README_RU.md`, таблица `payload_kind` (в пределах
+- [x] `README.md` и `README_RU.md`, таблица `payload_kind` (в пределах
       `:204-261`): меток стало пять
-- [ ] `README.md:246,249` и те же строки `README_RU.md`: деление `empty_shape`
+- [x] `README.md:246,249` и те же строки `README_RU.md`: деление `empty_shape`
       на «тихую» и «падающую» половины и совет следить за парой
       `payload_kind = "dict"` + `calls_count = null` — такого тела экспорт больше
       не пропускает, следить за ним не нужно
-- [ ] `README.md` и `README_RU.md`, таблица `level` (`:259`) и абзац под ней:
+- [x] `README.md` и `README_RU.md`, таблица `level` (`:259`) и абзац под ней:
       `api_error` больше не безусловно `error`; фраза про падение с
       `AttributeError` / `TypeError`, абзац про `offset > 0` («файл записан,
       таска зелёная, данные неполные») и рекомендация алерта на `:226`/`:251`
       требуют переписывания
-- [ ] `README.md` и `README_RU.md` — раздел про надёжность: ошибка в теле
+- [x] `README.md` и `README_RU.md` — раздел про надёжность: ошибка в теле
       распознаётся и ретраится, ноль звонков при ошибке больше не зелёный,
       хроника попыток в логе таска, предупреждение про `execution_timeout` с
       указанием предельного времени страницы
-- [ ] `CHANGELOG.md` — новая секция `## [0.6.0] - <дата>` над выпущенной
+- [x] `CHANGELOG.md` — новая секция `## [0.6.0] - <дата>` над выпущенной
       `0.5.0`: `### Fixed` — ошибка
       в `result.error` не распознавалась; `### Changed` — ретраи по кодам,
       падение на непригодном теле, хроника в логе таска, новое значение
       `payload_kind`, следствие по времени выполнения
-- [ ] запустить `.venv/bin/pytest -q` в последний раз
-- [ ] перенести этот план в `docs/plans/completed/`
+- [x] запустить `.venv/bin/pytest -q` в последний раз — 505 passed
+- [x] перенести этот план в `docs/plans/completed/` (пропущено на этом шаге —
+      перенос делает финальная фаза прогона, а не задача)
 
 ## Post-Completion
 
@@ -842,6 +869,15 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - прогнать DAG `osnova_prices_avito` за период, на котором ловилась ошибка, и
   убедиться, что таск падает с внятным сообщением, а не собирает ноль звонков
 - прогнать день без звонков и убедиться, что таск зелёный
+- **до тега `v0.6.0`** — проследить первую выгрузку дня, в котором больше 1000
+  звонков, то есть первую многостраничную. Эмпирика в плане собрана только на
+  `offset=0`: пустой день отвечает `{"result": {"calls": []}}`, и правило
+  «тело без читаемого `calls` роняет страницу» опирается на это. Как отвечает
+  страница за последней записью, неизвестно. В Loki найти событие с
+  `request_body_offset > 0` и посмотреть `payload_kind`, `calls_count` и
+  `response_body`: если завершающая страница отвечает без ключа `calls`
+  (`payload_kind = calls_absent`), правило нужно ослабить для `offset > 0` —
+  иначе многостраничная выгрузка падает и теряет уже собранные записи
 - посмотреть в Loki, что `error_code`/`error_message` заполнены, а уровни
   промежуточных попыток — `warn`
 
