@@ -80,7 +80,7 @@ Some refusals arrive inside an HTTP 200: `{"result": {"error": {"code": 1003, "m
 - **Raised at once** — `1000`, `1001`, `1004`, `400`, `404`. The server refuses the request itself, and a repeat brings back the same answer.
 - **Sent through a token refresh** — `1002` and `401`, the two spellings of a refused authorization. The token is refreshed and the request repeated once, exactly as after an HTTP 401, and without a pause.
 
-**A zero is never green when it came from a failure.** A body the provider cannot read a `calls` list of dicts out of — an error object, a missing `calls`, `calls: null`, `{"calls": "abc"}`, `{"result": null}`, `{"calls": [null]}`, or a body that is not an object at all (`["a", "b"]`) — fails the task with an `AirflowException` naming what the body held instead: `no readable calls (payload_kind=dict, calls_count=1)`. A period that really holds no calls, `{"result": {"calls": []}}`, stays green and writes no file, exactly as before.
+**A zero is never green when it came from a failure.** A body the provider cannot read a `calls` list of dicts out of — an error object, a missing `calls`, `calls: null`, `{"calls": "abc"}`, `{"result": null}`, `{"calls": [null]}`, or a body that is not an object at all (`["a", "b"]`) — fails the task with an `AirflowException` naming what the body held instead: `no readable calls (payload_kind=dict, calls_count=1)`. A period that really holds no calls, `{"result": {"calls": []}}`, stays green and writes no file.
 
 **Every unsuccessful attempt leaves one line in the task log**, the last one included, so a minute of waiting reads as a chronicle rather than as a silence:
 
@@ -277,7 +277,7 @@ Every `empty_shape` ends the attempt with an `AirflowException`; `payload_kind` 
 
 The one body the export goes on reading is a `calls` that is a list of dicts, the empty list of a period without calls included — and that one is `success`, not `empty_shape`.
 
-`offset` says how much the failure cost. At `offset = 0` nothing had been collected yet; at `offset > 0` pagination broke in the middle, and the records gathered before it go down with the run instead of into a partial file. Either way the task ends red, which is the signal to alert on: an incomplete export that looks like a successful run is no longer one of the outcomes.
+`offset` says how much the failure cost. At `offset = 0` nothing had been collected yet; at `offset > 0` pagination broke in the middle, and the records gathered before it go down with the run instead of into a partial file. Either way the task ends red, which is the signal to alert on: every failure ends the run, so the red task is the alert and a file on disk means a complete export.
 
 ### Severity (`level`)
 

@@ -133,6 +133,23 @@ def _sample_call(
     }
 
 
+_AVITO_LOGGER = "airflow_provider_avito.hooks.avito"
+
+
+def _attempt_lines(caplog) -> list[str]:
+    """The lines unsuccessful attempts left in the task log, in order."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == _AVITO_LOGGER and r.levelno == logging.WARNING
+    ]
+
+
+def _body_error(code: object, message: object, **extra) -> dict:
+    """The wrapped shape the endpoint writes a refusal into."""
+    return {"result": {"error": {"code": code, "message": message, **extra}}}
+
+
 # ---------------------------------------------------------------------------
 # Test _get_credentials
 # ---------------------------------------------------------------------------
@@ -4221,8 +4238,8 @@ class TestAWholeRunThroughGetCalls:
     def test_the_error_the_endpoint_hides_in_a_200_ends_the_run_instead_of_greening_it(self):
         """The answer this whole path exists for: four refusals, no zero, no file.
 
-        Read end to end through `get_calls`, because that is where the refusal
-        used to become an empty list and a green task.
+        Read end to end through `get_calls`, because `get_calls` is where the
+        refusal would otherwise be read as an empty page.
         """
         refused = {"result": {"error": {"code": 1003, "message": "не удалось получить данные"}}}
         hook = _make_hook_with_loki_and_token(login="acct")
@@ -4318,23 +4335,6 @@ class TestEventAccountId:
 # ---------------------------------------------------------------------------
 # Test the chronicle an export leaves in the task log
 # ---------------------------------------------------------------------------
-
-
-_AVITO_LOGGER = "airflow_provider_avito.hooks.avito"
-
-
-def _attempt_lines(caplog) -> list[str]:
-    """The lines unsuccessful attempts left in the task log, in order."""
-    return [
-        r.getMessage()
-        for r in caplog.records
-        if r.name == _AVITO_LOGGER and r.levelno == logging.WARNING
-    ]
-
-
-def _body_error(code: object, message: object, **extra) -> dict:
-    """The wrapped shape the endpoint writes a refusal into."""
-    return {"result": {"error": {"code": code, "message": message, **extra}}}
 
 
 class TestAttemptChronicle:
@@ -4443,7 +4443,7 @@ class TestAttemptChronicle:
             "code 1001 (ошибка валидации): bad"
         ]
 
-    def test_the_auth_cycle_is_no_longer_the_silent_path(self, caplog):
+    def test_both_refusals_of_the_auth_cycle_are_on_the_record(self, caplog):
         """Both refusals — the HTTP one and the one in a 200 body — are on the record."""
         hook = _make_hook_with_loki_and_token()
         refused_in_body = _mock_response(200, _body_error(1002, "token expired"))

@@ -275,12 +275,26 @@ def _is_falsy_calls(calls: object) -> bool:
         return False
 
 
+def _unwrap_payload(data: dict) -> object:
+    """Return the object a page's fields sit in: ``data["result"]``, or *data* itself.
+
+    The endpoint answers both the documented ``{"calls": [...]}`` shape and the
+    ``{"result": {"calls": [...]}}`` shape, and where the page sits is one fact
+    kept in one place: :func:`_summarize_calls` reads a body's shape through
+    this step and ``get_calls`` takes the page out through it.
+
+    Reads *data* the way any body of unknown provenance is read — a ``dict.get``
+    of a subclass runs code of its own — so a caller wanting the answer never to
+    raise runs it inside its own guard.
+    """
+    return data.get("result", data)
+
+
 def _summarize_calls(data: object) -> tuple[int | None, bool, str]:
     """Return (calls_count, shape_ok, payload_kind) for a raw body.
 
-    Mirrors the unwrapping ``get_calls`` performs: both the documented
-    ``{"calls": [...]}`` shape and the ``{"result": {"calls": [...]}}`` shape
-    Avito returns in practice.
+    The body is unwrapped by :func:`_unwrap_payload`, the same step ``get_calls``
+    takes to reach the page.
 
     Never raises, and the guarantee is whole rather than a property of the
     values a real body holds: the answer decides whether the export goes on, and
@@ -295,8 +309,10 @@ def _summarize_calls(data: object) -> tuple[int | None, bool, str]:
     attempt on that answer.  ``calls_count`` is None whenever there is no list
     to count.
 
-    ``payload_kind`` stays purely descriptive: it is a bounded label naming the
-    level at which the body stopped matching, not the decision taken on it.
+    ``payload_kind`` is a bounded label naming the level at which the body
+    stopped matching, and the refusal is worded from it: it picks the outcome
+    the event carries and :func:`_describe_unreadable_body` quotes it into both
+    the exception that ends the attempt and the line the attempt logs.
 
     * ``"dict"`` — the body unwraps to a dict holding ``calls``, whether that
       value is the list it promises or an empty one of another type.
@@ -313,7 +329,7 @@ def _summarize_calls(data: object) -> tuple[int | None, bool, str]:
     try:
         if not isinstance(data, dict):
             return None, False, "non_dict"
-        payload = data.get("result", data)
+        payload = _unwrap_payload(data)
         if not isinstance(payload, dict):
             return None, False, "result_non_dict"
         if "calls" not in payload:
@@ -426,8 +442,8 @@ def _describe_error(code: int | None, message: str | None) -> str:
     return head or message or "no code and no message"
 
 
-def _stamp_response_error(event: dict, resp: object) -> str | None:
-    """Copy the refusal a non-200 answer carries onto *event* and read it back.
+def _stamp_response_error(event: dict, resp: object) -> None:
+    """Copy the refusal a non-200 answer carries onto *event*.
 
     The body goes through the same :func:`_find_error` and :func:`_summarize_error`
     as an HTTP-200 one, so the exception, the line the attempt logs and the
@@ -435,8 +451,8 @@ def _stamp_response_error(event: dict, resp: object) -> str | None:
     terms: a dashboard grouping by ``error_code`` sees the refusals that came
     with a status as well as the ones that came inside a 200.  An answer that
     names no error this way — HTML from a proxy, an empty answer, a ``json()``
-    that raises — is described by its status alone, which is what ``None``
-    stands for here.
+    that raises — leaves the pair as it found it and is described by its status
+    alone.
 
     Parsing the whole document is what ``resp.json()`` costs, and it is the same
     cost the HTTP-200 branch pays: what :func:`_bounded_body` bounds is the copy
@@ -448,13 +464,10 @@ def _stamp_response_error(event: dict, resp: object) -> str | None:
     """
     try:
         error = _find_error(resp.json())
-        if error is None:
-            return None
-        code, message = _summarize_error(error)
-        event["error_code"], event["error_message"] = code, message
-        return _describe_error(code, message)
+        if error is not None:
+            event["error_code"], event["error_message"] = _summarize_error(error)
     except Exception:
-        return None
+        pass
 
 
 def _describe_unreadable_body(event: dict) -> str:
@@ -466,6 +479,10 @@ def _describe_unreadable_body(event: dict) -> str:
     list holding non-dict elements counts them.  The exception that ends the
     attempt and the line it logs are built from this one phrase, so a reader
     comparing the two never has to reconcile them.
+
+    Reads the event's own keys, so it runs on an event this module assembled;
+    both the raising path and the reporting guard call it, and neither has room
+    for a failure of its own.
     """
     detail = f"payload_kind={event['payload_kind']}"
     if event["calls_count"] is not None:
@@ -803,20 +820,17 @@ def _classify_ok_body(event: dict, data: object) -> bool:
     would make the diagnostics schema part of the export's behaviour, so that
     editing the set of fields would edit what the provider does.  Never raises.
     """
-    (
-        event["calls_count"],
-        event["calls_shape_ok"],
-        event["payload_kind"],
-    ) = _summarize_calls(data)
-    if event["payload_kind"] == "non_dict":
+    count, shape_ok, kind = _summarize_calls(data)
+    event["calls_count"], event["calls_shape_ok"], event["payload_kind"] = count, shape_ok, kind
+    if kind == "non_dict":
         event["outcome"] = "unexpected_error"
     else:
         # `success` covers a well-formed page (including an empty one, meaning
         # "no calls in this period"); `empty_shape` flags a body in which no
         # `calls` list of dicts was recognised, and `payload_kind` names the
         # level at which it stopped matching.
-        event["outcome"] = "success" if event["calls_shape_ok"] else "empty_shape"
-    return event["calls_shape_ok"]
+        event["outcome"] = "success" if shape_ok else "empty_shape"
+    return shape_ok
 
 
 def _stamp_duration(event: dict, started: float) -> None:
@@ -1144,6 +1158,9 @@ class AvitoHook(BaseHook):
             # Set where a pause follows: a non-final retryable status, and a
             # non-final retryable error code inside an HTTP-200 body.
             retry_delay: float | None = None
+            # One spelling of "nothing follows this one", read by every branch
+            # that has a repeat to offer.
+            last_attempt = attempt == max_attempts - 1
             # Per attempt, so that a network failure reports the absence of a
             # response instead of the body the previous attempt received.
             resp: requests.Response | None = None
@@ -1191,7 +1208,7 @@ class AvitoHook(BaseHook):
                                 f"{_describe_error(code, message)}"
                             )
                         event["outcome"] = "api_error"
-                        if code in _FATAL_ERROR_CODES or attempt >= max_attempts - 1:
+                        if code in _FATAL_ERROR_CODES or last_attempt:
                             raise AirflowException(
                                 "Avito API returned HTTP-200 with error: "
                                 f"{_describe_error(code, message)}"
@@ -1222,22 +1239,20 @@ class AvitoHook(BaseHook):
                     if rate_limited:
                         _record_rate_limit(event, resp)
                     event["outcome"] = "retryable_error"
-                    if attempt < max_attempts - 1:
-                        retry_delay = (
-                            _RATE_LIMIT_DELAY if rate_limited else _BACKOFF_DELAYS[attempt]
-                        )
-                    else:
+                    if last_attempt:
                         raise AirflowException(
                             f"Avito API returned {resp.status_code} for {_CALLS_URL} "
                             f"(attempt {attempt + 1})"
                         )
+                    retry_delay = _RATE_LIMIT_DELAY if rate_limited else _BACKOFF_DELAYS[attempt]
                 else:
                     event["outcome"] = "http_error"
-                    refusal = _stamp_response_error(event, resp)
-                    raise AirflowException(
-                        f"Avito API error {resp.status_code} for {_CALLS_URL}"
-                        + (f": {refusal}" if refusal else "")
-                    )
+                    _stamp_response_error(event, resp)
+                    message = f"Avito API error {resp.status_code} for {_CALLS_URL}"
+                    code, error_message = event["error_code"], event["error_message"]
+                    if code is not None or error_message:
+                        message = f"{message}: {_describe_error(code, error_message)}"
+                    raise AirflowException(message)
             except BaseException as e:
                 # Safety net: record what escaped, then let the original exception
                 # through untouched — type, message and traceback are the caller's
@@ -1446,7 +1461,7 @@ class AvitoHook(BaseHook):
             # `_make_request` returns a body only once `_summarize_calls` has
             # read a `calls` list of dicts out of it, so the unwrapping here
             # repeats a step that has already succeeded.
-            payload = data.get("result", data)
+            payload = _unwrap_payload(data)
             calls = payload["calls"]
 
             if not calls:

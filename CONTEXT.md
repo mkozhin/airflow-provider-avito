@@ -221,7 +221,7 @@ keys hold nested objects — `request_headers` and `request_body`, the request a
 it went out — which `| json` in LogQL flattens with an underscore
 (`request_body_offset`, `request_headers_Authorization`).
 
-Classifying a body is no longer purely observational. `_summarize_calls`'s shape
+Classifying a body steers control flow. `_summarize_calls`'s shape
 answer decides whether the export may go on reading, and `_summarize_error`'s
 code decides the fate of the attempt — neither helper raises, and neither depends
 on Loki, but both answers steer control flow. The values steering it are the ones
