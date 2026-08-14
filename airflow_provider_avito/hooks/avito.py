@@ -397,6 +397,73 @@ def _describe_error_code(code: int) -> str:
     return f"{code} ({meaning})" if meaning else str(code)
 
 
+def _describe_error(code: int | None, message: str | None) -> str:
+    """Read a refusal out of its two parsed parts, for a human.
+
+    The composition is the same wherever the refusal is told — the line an
+    attempt logs and the text of the exception that ends the page: the code with
+    its reading first, the server's own message after it.  Either part may be
+    missing, and the phrase then holds what there is.  ``message`` arrives
+    already bounded by :func:`_summarize_error`.
+    """
+    head = f"code {_describe_error_code(code)}" if code is not None else None
+    if head is not None and message:
+        return f"{head}: {message}"
+    return head or message or "no code and no message"
+
+
+def _attempt_reason(event: dict) -> str:
+    """Read a finished attempt as the phrase naming why it failed.
+
+    Assembled from parsed fields only — the HTTP status, the error code with its
+    reading, the server's message, the label naming what the body held instead
+    of a page, the position a JSON document broke at, the type of a network
+    failure.  The raw answer belongs to the other channel: it travels in the
+    event's ``response_body``, bounded and with the token cut out, and never
+    reaches the task log (see CONTEXT.md).
+
+    Reads the event's own keys, so it runs on an event this module assembled.
+    """
+    status = event["http_status"]
+    parts = [f"HTTP {status}" if status is not None else "no response"]
+    code, message = event["error_code"], event["error_message"]
+    if code is not None or message:
+        parts.append(_describe_error(code, message))
+    outcome = event["outcome"]
+    if outcome in ("empty_shape", "unexpected_error") and event["payload_kind"] is not None:
+        parts.append(f"no readable calls (payload_kind={event['payload_kind']})")
+    elif outcome == "invalid_json":
+        position = event["exception_message"]
+        parts.append(f"invalid JSON ({position})" if position else "invalid JSON")
+    elif outcome in ("network_error", "unexpected_error") and event["exception_type"] is not None:
+        parts.append(event["exception_type"])
+    return ", ".join(parts)
+
+
+def _log_attempt(event: dict, retry_delay: float | None) -> None:
+    """Write the one task-log line an unsuccessful attempt leaves behind.
+
+    Every outcome but ``success`` gets a line, the last attempt of a page
+    included: the attempt after which the task fails is the one whose reason is
+    wanted most, and a chronicle that stopped one line short of it would answer
+    the question "what was tried, and why did it end" everywhere except there.
+    The final line differs by what it lacks — ``Retrying in N s`` appears only
+    where a pause really follows, so a reader and a test tell the two apart by
+    the same word.
+
+    The frame is English, like the rest of the module's lines; the reading of a
+    code is Russian, like the values of ``_STATUS_MAP``.
+    """
+    line = (
+        f"Avito callsByTime offset={event['offset']}: "
+        f"attempt {event['attempt']}/{event['max_attempts']} failed — "
+        f"{_attempt_reason(event)}"
+    )
+    if retry_delay is not None:
+        line = f"{line}. Retrying in {retry_delay} s"
+    log.warning("%s", line)
+
+
 def _bounded_header(value: object) -> str | None:
     """Bound a response header value to a short, diagnostics-sized string.
 
@@ -942,6 +1009,11 @@ class AvitoHook(BaseHook):
         so this flag is what keeps the two apart in Loki.  It describes the
         call, not its result, and never touches control flow.
 
+        Every attempt that did not bring a page back leaves one line in the task
+        log, the last one included, so that a minute of waiting reads as a
+        chronicle rather than as a silence.  The line carries parsed fields
+        only — see :func:`_attempt_reason`.
+
         Every attempt emits exactly one diagnostic event to ``self._loki`` when
         a client is configured. The event carries how the attempt went, the
         request as it went out with the bearer token masked, and — whenever
@@ -1035,12 +1107,13 @@ class AvitoHook(BaseHook):
                             event["outcome"] = "auth_error"
                             raise _AvitoAuthError(
                                 "Avito API refused authorization: "
-                                f"{_describe_error_code(code)}"
+                                f"{_describe_error(code, message)}"
                             )
                         event["outcome"] = "api_error"
                         if code in _FATAL_ERROR_CODES or attempt >= max_attempts - 1:
                             raise AirflowException(
-                                f"Avito API returned HTTP-200 with error: {error}"
+                                "Avito API returned HTTP-200 with error: "
+                                f"{_describe_error(code, message)}"
                             )
                         # An error in a 200 means the request reached the
                         # backend and spent the quota, so the wait is the
@@ -1099,9 +1172,13 @@ class AvitoHook(BaseHook):
                 # the attempt a stop cut short goes unreported, deliberately —
                 # the reason for it is in the Airflow task log.
                 in_flight = sys.exc_info()[1]
-                if self._loki is not None and (
-                    in_flight is None or isinstance(in_flight, Exception)
-                ):
+                reportable = in_flight is None or isinstance(in_flight, Exception)
+                if reportable and event["outcome"] != "success":
+                    # The task log gets the chronicle of the page: one line per
+                    # attempt that did not bring a page back, whether a pause
+                    # follows it or the exception in flight ends the export.
+                    _log_attempt(event, retry_delay)
+                if self._loki is not None and reportable:
                     try:
                         _emit_event(self._loki, event, resp, token)
                     except Exception as diag_error:
@@ -1301,6 +1378,11 @@ class AvitoHook(BaseHook):
             # A full page means the next one may hold records too, so hold the
             # rate-limit window before asking for it.
             if len(calls) >= limit:
+                log.info(
+                    "Avito callsByTime: full page collected, waiting %d s before offset=%d",
+                    _RATE_LIMIT_DELAY,
+                    offset,
+                )
                 time.sleep(_RATE_LIMIT_DELAY)
 
         log.info("Collected %d calls for %s — %s", len(result), date_from, date_to)

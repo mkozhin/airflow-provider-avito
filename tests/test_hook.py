@@ -4,7 +4,7 @@ import copy
 import json
 import logging
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 from typing import NamedTuple
 from unittest.mock import MagicMock, create_autospec, patch
@@ -3141,14 +3141,15 @@ class TestFailingPushIsInert:
     def test_api_error_keeps_its_type_and_message(self):
         hook = _make_hook_with_loki()
         hook._loki.push.side_effect = Exception("loki down")
-        error = {"code": 1001, "message": "bad"}
-        resp = _mock_response(200, {"error": error})
+        resp = _mock_response(200, {"error": {"code": 1001, "message": "bad"}})
 
         with patch("requests.post", return_value=resp):
             with pytest.raises(AirflowException) as excinfo:
                 hook._make_request("tok", 0, _DT_FROM)
 
-        assert str(excinfo.value) == f"Avito API returned HTTP-200 with error: {error}"
+        assert str(excinfo.value) == (
+            "Avito API returned HTTP-200 with error: code 1001 (ошибка валидации): bad"
+        )
 
     def test_the_push_failure_is_logged_as_a_type_without_a_traceback(self, caplog):
         """The Airflow log gets the kind of failure; a proxy URL in its text does not."""
@@ -4131,3 +4132,298 @@ class TestEventAccountId:
             hook.get_calls("2026-06-09", "2026-06-09")
 
         assert [e["account_id"] for e in _events(hook)] == ["X", "Y"]
+
+
+# ---------------------------------------------------------------------------
+# Test the chronicle an export leaves in the task log
+# ---------------------------------------------------------------------------
+
+
+_AVITO_LOGGER = "airflow_provider_avito.hooks.avito"
+
+
+def _attempt_lines(caplog) -> list[str]:
+    """The lines unsuccessful attempts left in the task log, in order."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == _AVITO_LOGGER and r.levelno == logging.WARNING
+    ]
+
+
+def _body_error(code: object, message: object, **extra) -> dict:
+    """The wrapped shape the endpoint writes a refusal into."""
+    return {"result": {"error": {"code": code, "message": message, **extra}}}
+
+
+class TestAttemptChronicle:
+    """A minute of waiting reads as a chronicle: one line per attempt, with its reason."""
+
+    def test_an_error_in_the_body_names_the_attempt_the_code_and_the_pause(self, caplog):
+        hook = _make_hook()
+        failed = _mock_response(200, _body_error(1003, "нет данных о звонках"))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=[failed, _mock_response(200, {"calls": []})]):
+                with patch("time.sleep"):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "code 1003 (внутренняя ошибка Avito): нет данных о звонках. Retrying in 62 s"
+        ]
+
+    def test_a_429_has_no_code_to_report_so_the_line_carries_none(self, caplog):
+        """The parts of the line are fixed in order; the code part appears where a code is."""
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch(
+                "requests.post",
+                side_effect=[_mock_response(429), _mock_response(200, {"calls": []})],
+            ):
+                with patch("time.sleep"):
+                    hook._make_request(_JWT_TOKEN, 1000, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=1000: attempt 1/4 failed — HTTP 429. Retrying in 62 s"
+        ]
+
+    def test_a_5xx_reports_the_rung_of_the_ladder_it_waits(self, caplog):
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch(
+                "requests.post",
+                side_effect=[_mock_response(502), _mock_response(200, {"calls": []})],
+            ):
+                with patch("time.sleep"):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 502. Retrying in 1 s"
+        ]
+
+    def test_the_pause_between_two_full_pages_is_announced(self, caplog):
+        """The minute between pages is the other silence, and it says why it waits."""
+        hook = _make_hook_with_loki_and_token()
+        responses = [
+            _mock_response(200, _page(_PAGE_LIMIT)),
+            _mock_response(200, {"result": {"calls": []}}),
+        ]
+
+        with caplog.at_level(logging.INFO, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=responses):
+                with patch("time.sleep"):
+                    hook.get_calls("2026-06-09", "2026-06-09")
+
+        info = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == _AVITO_LOGGER and r.levelno == logging.INFO
+        ]
+        assert info[0] == (
+            "Avito callsByTime: full page collected, waiting 62 s before offset=1000"
+        )
+
+    def test_the_last_attempt_is_in_the_log_too_and_promises_no_retry(self, caplog):
+        """The attempt after which the task fails is the one whose reason is wanted most."""
+        hook = _make_hook()
+        failed = _mock_response(200, _body_error(1003, "нет данных о звонках"))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=failed):
+                with patch("time.sleep"):
+                    with pytest.raises(AirflowException):
+                        hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        lines = _attempt_lines(caplog)
+        assert len(lines) == 4
+        assert lines[-1] == (
+            "Avito callsByTime offset=0: attempt 4/4 failed — HTTP 200, "
+            "code 1003 (внутренняя ошибка Avito): нет данных о звонках"
+        )
+        assert "Retrying" not in lines[-1]
+        assert all("Retrying in 62 s" in line for line in lines[:-1])
+
+    def test_a_fatal_code_writes_one_line_and_promises_nothing(self, caplog):
+        hook = _make_hook()
+        refused = _mock_response(200, _body_error(1001, "bad"))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=refused):
+                with patch("time.sleep") as mock_sleep:
+                    with pytest.raises(AirflowException):
+                        hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        mock_sleep.assert_not_called()
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "code 1001 (ошибка валидации): bad"
+        ]
+
+    def test_the_auth_cycle_is_no_longer_the_silent_path(self, caplog):
+        """Both refusals — the HTTP one and the one in a 200 body — are on the record."""
+        hook = _make_hook_with_loki_and_token()
+        refused_in_body = _mock_response(200, _body_error(1002, "token expired"))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=[_mock_response(401), refused_in_body]):
+                with patch("time.sleep"):
+                    with pytest.raises(AirflowException, match="after token refresh"):
+                        hook._request_calls_page(0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 401",
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "code 1002 (ошибка авторизации): token expired",
+        ]
+
+    def test_a_body_without_a_readable_page_says_what_it_held_instead(self, caplog):
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, {"result": {}})):
+                with pytest.raises(AirflowException):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "no readable calls (payload_kind=calls_absent)"
+        ]
+
+    def test_an_undecodable_answer_reports_where_it_broke(self, caplog):
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_undecodable_response()):
+                with pytest.raises(ValueError):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — HTTP 200, "
+            "invalid JSON (Expecting value: line 1 column 1 (char 0))"
+        ]
+
+    def test_an_answer_that_never_came_reports_the_kind_of_failure(self, caplog):
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=requests.ConnectionError("boom")):
+                with pytest.raises(AirflowException):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == [
+            "Avito callsByTime offset=0: attempt 1/4 failed — no response, ConnectionError"
+        ]
+
+    def test_a_page_that_came_back_leaves_no_line(self, caplog):
+        """`success` is the one outcome with nothing to explain; get_calls counts it."""
+        hook = _make_hook()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, {"calls": []})):
+                hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _attempt_lines(caplog) == []
+
+    @pytest.mark.parametrize(
+        "responses, outcomes",
+        [
+            ([_mock_response(503)] * 4, {"retryable_error"}),
+            ([_mock_response(200, _body_error(1003, "timeout"))] * 4, {"api_error"}),
+            ([_mock_response(401)] * 2, {"auth_error"}),
+            ([_mock_response(200, _body_error(1002, "expired"))] * 2, {"auth_error"}),
+            ([_mock_response(200, {"result": {}})], {"empty_shape"}),
+            ([_mock_response(200, [])], {"unexpected_error"}),
+            ([_undecodable_response()], {"invalid_json"}),
+            ([requests.ConnectionError("boom")], {"network_error"}),
+            ([_mock_response(400)], {"http_error"}),
+        ],
+        ids=[
+            "retryable_error",
+            "api_error",
+            "auth_error_over_http",
+            "auth_error_in_the_body",
+            "empty_shape",
+            "unexpected_error",
+            "invalid_json",
+            "network_error",
+            "http_error",
+        ],
+    )
+    def test_every_attempt_without_a_page_leaves_exactly_one_line(
+        self, responses, outcomes, caplog
+    ):
+        """The closed list, held to the events: as many lines as attempts that failed."""
+        hook = _make_hook_with_loki_and_token()
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", side_effect=responses):
+                with patch("time.sleep"):
+                    with suppress(AirflowException, ValueError):
+                        hook._request_calls_page(0, _DT_FROM)
+
+        failed = [e for e in _events(hook) if e["outcome"] != "success"]
+        assert {e["outcome"] for e in failed} == outcomes
+        assert len(_attempt_lines(caplog)) == len(failed)
+
+
+class TestWhatTheTaskLogIsAllowedToCarry:
+    """Parsed fields only: the raw answer travels in the event, not in the log."""
+
+    def test_a_long_message_reaches_the_log_bounded(self, caplog):
+        hook = _make_hook()
+        message = "м" * 400
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch(
+                "requests.post", return_value=_mock_response(200, _body_error(1001, message))
+            ):
+                with pytest.raises(AirflowException):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        line = _attempt_lines(caplog)[0]
+        assert message not in line
+        assert "м" * 299 + "…" in line
+
+    def test_nothing_but_the_code_and_the_message_leaves_the_body(self, caplog):
+        """A mark next to the error and inside `calls` stays in Loki's channel."""
+        hook = _make_hook()
+        body = {
+            "result": {
+                "error": {"code": 1003, "message": "backend timed out", "details": _BODY_MARK},
+                "calls": [{"id": 1, "note": _BODY_MARK}],
+            }
+        }
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, body)):
+                with patch("time.sleep"):
+                    with pytest.raises(AirflowException):
+                        hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        text = "\n".join(_attempt_lines(caplog))
+        assert _BODY_MARK not in text
+        assert "1003" in text
+        assert "backend timed out" in text
+        assert "offset=0" in text
+        # The request carries more than its offset; the line names only that.
+        assert _DT_FROM not in text
+        assert _JWT_TOKEN not in text
+
+    def test_a_token_quoted_back_by_the_server_reaches_the_log(self, caplog):
+        """A deliberate boundary, not an oversight: by then the token is already refused.
+
+        The reasoning is the one that already admits it to ``error_message``
+        (CONTEXT.md): the message answers a request this very token made.
+        """
+        hook = _make_hook()
+        echo = f"token {_JWT_TOKEN} is not valid"
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=_mock_response(200, _body_error(1002, echo))):
+                with pytest.raises(_AvitoAuthError):
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        assert _JWT_TOKEN in _attempt_lines(caplog)[0]
