@@ -16,7 +16,10 @@ from airflow.models import Connection
 
 from airflow_provider_avito.hooks.avito import (
     CALL_FIELDS,
+    _AUTH_ERROR_CODES,
     _BODY_LIMIT,
+    _ERROR_CODE_MEANINGS,
+    _FATAL_ERROR_CODES,
     _OUTCOME_UNKNOWN,
     _PAGE_LIMIT,
     _TOKEN_HEAD,
@@ -30,6 +33,7 @@ from airflow_provider_avito.hooks.avito import (
     _bounded_body,
     _bounded_header,
     _decoder_position,
+    _describe_error_code,
     _event_level,
     _find_error,
     _mask_token,
@@ -1382,6 +1386,41 @@ class TestFindError:
         body = {"result": {_HostileKey(): 1, "code": 1, "message": "m"}}
 
         assert _find_error(body) is None
+
+
+# ---------------------------------------------------------------------------
+# Test the error-code tables and _describe_error_code
+# ---------------------------------------------------------------------------
+
+
+class TestDescribeErrorCode:
+    def test_a_business_code_is_spelled_out(self):
+        assert _describe_error_code(1003) == "1003 (внутренняя ошибка Avito)"
+
+    def test_an_http_shaped_code_is_spelled_out(self):
+        assert _describe_error_code(429) == "429 (превышен лимит запросов)"
+
+    def test_an_unknown_code_is_printed_bare(self):
+        assert _describe_error_code(1099) == "1099"
+        assert _describe_error_code(0) == "0"
+
+    def test_every_code_the_specification_names_has_a_reading(self):
+        assert set(_ERROR_CODE_MEANINGS) == {1000, 1001, 1002, 1003, 1004, 400, 401, 404, 429, 500}
+
+
+class TestErrorCodeTables:
+    def test_the_two_sets_name_no_code_in_common(self):
+        assert not _FATAL_ERROR_CODES & _AUTH_ERROR_CODES
+
+    def test_the_retried_codes_belong_to_neither_set(self):
+        """1003 is the observed timeout, 429 and 500 the statuses retried anyway."""
+        for code in (1003, 429, 500):
+            assert code not in _FATAL_ERROR_CODES
+            assert code not in _AUTH_ERROR_CODES
+
+    def test_every_classified_code_has_a_reading(self):
+        for code in _FATAL_ERROR_CODES | _AUTH_ERROR_CODES:
+            assert _describe_error_code(code) != str(code)
 
 
 # ---------------------------------------------------------------------------

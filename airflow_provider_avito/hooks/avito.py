@@ -28,6 +28,40 @@ _BACKOFF_DELAYS = [1, 2, 4]
 #: window's boundary falls and how long the request itself takes to reach it.
 _RATE_LIMIT_DELAY = 62
 
+#: Error codes for which a repeat brings back the same answer: the request
+#: itself is what the server refuses.  Two sets of codes share the one ``code``
+#: field — the business codes of ``CpaError`` (``swagger.json:315``) and the
+#: HTTP-shaped ones of ``validatingError`` (``:948``) and ``notFoundError``
+#: (``:879``) — and a malformed request is malformed in either spelling.
+#: ``429`` and ``500`` stay out: those are the refusals the provider already
+#: retries by HTTP status, and in a body they say the same thing.  Everything
+#: named by neither this set nor :data:`_AUTH_ERROR_CODES` is retried.
+_FATAL_ERROR_CODES = frozenset({1000, 1001, 1004, 400, 404})
+
+#: Authorization codes in a body: the same meaning as HTTP 401, so they take
+#: the same path — refresh the token and repeat once.  ``1002`` is
+#: ``CpaError``'s spelling (``swagger.json:315``), ``401`` the HTTP-shaped one;
+#: a refusal to authorize stays one whichever set spells it.
+_AUTH_ERROR_CODES = frozenset({1002, 401})
+
+#: Reading for a code, for the task log.  Covers every code the specification
+#: names: the business codes of ``CpaError`` (``swagger.json:315``) and the
+#: HTTP-shaped ones of ``validatingError`` (``:948``), ``notFoundError``
+#: (``:879``), ``tooManyRequestsError`` (``:929``) and ``serviceError``
+#: (``:904``).  A code from outside the specification is printed bare.
+_ERROR_CODE_MEANINGS: dict[int, str] = {
+    1000: "пустой запрос",
+    1001: "ошибка валидации",
+    1002: "ошибка авторизации",
+    1003: "внутренняя ошибка Avito",
+    1004: "не найдено",
+    400: "ошибка валидации",
+    401: "ошибка авторизации",
+    404: "не найдено",
+    429: "превышен лимит запросов",
+    500: "внутренняя ошибка сервера",
+}
+
 _PAGE_LIMIT = 1000
 
 #: The one endpoint this provider instruments: every diagnostic event describes
@@ -345,6 +379,18 @@ def _find_error(data: object) -> object | None:
         return None
     except Exception:
         return None
+
+
+def _describe_error_code(code: int) -> str:
+    """Spell a code out for the task log: ``"1003 (внутренняя ошибка Avito)"``.
+
+    A code the specification does not name is printed bare — ``"1099"`` — since
+    inventing a reading for it would say more than is known.  The argument is a
+    code and only a code: :func:`_summarize_error` hands over ``int | None``,
+    and the caller assembles the line without this part when there is no code.
+    """
+    meaning = _ERROR_CODE_MEANINGS.get(code)
+    return f"{code} ({meaning})" if meaning else str(code)
 
 
 def _bounded_header(value: object) -> str | None:
