@@ -1987,6 +1987,7 @@ def _level_event(outcome: str, **overrides) -> dict:
         "after_token_refresh": False,
         "attempt": 1,
         "max_attempts": 3,
+        "error_code": None,
     }
     event.update(overrides)
     return event
@@ -2035,7 +2036,6 @@ class TestEventLevel:
     @pytest.mark.parametrize(
         "outcome",
         [
-            "api_error",
             "http_error",
             "network_error",
             "invalid_json",
@@ -2045,6 +2045,29 @@ class TestEventLevel:
     )
     def test_a_failed_request_is_an_error(self, outcome):
         assert _event_level(_level_event(outcome)) == "error"
+
+    def test_a_retryable_code_in_the_body_with_attempts_left_is_a_warning(self):
+        """1003 is a timeout inside Avito, and a repeat is still ahead."""
+        event = _level_event("api_error", attempt=2, max_attempts=3, error_code=1003)
+
+        assert _event_level(event) == "warn"
+
+    def test_a_retryable_code_in_the_body_on_the_last_attempt_is_an_error(self):
+        event = _level_event("api_error", attempt=3, max_attempts=3, error_code=1003)
+
+        assert _event_level(event) == "error"
+
+    def test_a_missing_code_in_the_body_is_read_as_retryable(self):
+        """An error object without a code is retried, so it is levelled as one."""
+        event = _level_event("api_error", attempt=1, max_attempts=3, error_code=None)
+
+        assert _event_level(event) == "warn"
+
+    def test_a_fatal_code_in_the_body_is_an_error_on_the_first_attempt(self):
+        """Nothing is ahead of it: the attempt that saw it is the last one."""
+        event = _level_event("api_error", attempt=1, max_attempts=3, error_code=1001)
+
+        assert _event_level(event) == "error"
 
     def test_every_outcome_maps_to_one_of_the_three_levels(self):
         """The short ``warn`` is the spelling Loki's level extraction recognises."""

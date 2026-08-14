@@ -584,7 +584,13 @@ def _event_level(event: dict) -> str:
     an empty first page means the period holds no calls at all.  A 401 before the
     token refresh is the token expiring, which fixes itself; a 401 after it means
     access did not come back.  A retryable status still has an attempt left is a
-    warning; the last one is a failure.
+    warning; the last one is a failure.  An error in the body of an HTTP-200 is
+    read the same way, with the code as the second question: an attempt left and
+    a code outside :data:`_FATAL_ERROR_CODES` still has a repeat ahead of it and
+    is a warning, while a fatal code has nothing ahead of it at any attempt.
+
+    The level stays a policy about what is worth acting on rather than a copy of
+    the outcome, which is why one outcome can carry two levels.
 
     Reads the event's own keys, so it runs on an event this module assembled.
     """
@@ -597,6 +603,8 @@ def _event_level(event: dict) -> str:
         return "error" if event["after_token_refresh"] else "warn"
     if outcome == "retryable_error" and event["attempt"] < event["max_attempts"]:
         return "warn"
+    if outcome == "api_error" and event["attempt"] < event["max_attempts"]:
+        return "error" if event["error_code"] in _FATAL_ERROR_CODES else "warn"
     return "error"
 
 
