@@ -766,23 +766,33 @@ CHANGELOG нужно назвать именно эту величину, а н�
 Своих тестов не пишет: каждый критерий доказывается тестом, написанным раньше, и
 здесь проверяется, что доказательство существует и проходит.
 
-- [ ] тело `{"result":{"error":{"code":1003,…}}}` четыре раза подряд роняет таск
+- [x] тело `{"result":{"error":{"code":1003,…}}}` четыре раза подряд роняет таск
       и не даёт зелёного нуля — тест ретраев из Task 4
-- [ ] тело `{"result":{"calls":[]}}` даёт зелёный таск и ноль звонков —
+      (`TestMakeRequestRetry::test_a_transient_code_is_retried_until_the_attempts_run_out`)
+- [x] тело `{"result":{"calls":[]}}` даёт зелёный таск и ноль звонков —
       тест зелёного нуля из Task 5
-- [ ] ошибка с фатальным кодом роняет таск без единой паузы — тесты из Task 4
-- [ ] `1002` в теле проходит через обновление токена без паузы, а текст второго
+      (`TestMakeRequestEventOutcomes::test_a_period_without_calls_stays_green_and_unpaused`)
+- [x] ошибка с фатальным кодом роняет таск без единой паузы — тесты из Task 4
+      (`TestMakeRequestRetry::test_a_fatal_code_costs_no_pause_at_all`, по коду на каждый
+      элемент `_FATAL_ERROR_CODES`)
+- [x] `1002` в теле проходит через обновление токена без паузы, а текст второго
       отказа не утверждает `HTTP 401` — тесты из Task 3
-- [ ] ретрай ошибки в теле не проваливается в ветку `http_error` — тест
+      (`TestAuthorizationRefusedInTheBody`: `test_the_retry_after_a_refresh_holds_no_pause`,
+      `test_a_second_refusal_in_the_body_claims_no_transport_status`)
+- [x] ретрай ошибки в теле не проваливается в ветку `http_error` — тест
       структурной ловушки из Task 4
-- [ ] каждый исход из закрытого списка Task 7 виден в логе таска отдельной
-      строкой, финальная — без `Retrying` — тесты из Task 7
-- [ ] в логе таска нет ничего из тела ответа, кроме `code` и `message`, и ничего
+      (`TestMakeRequestEventOutcomes::test_a_retried_body_error_never_becomes_an_http_error`)
+- [x] каждый исход из закрытого списка Task 7 виден в логе таска отдельной
+      строкой, финальная — без `Retrying` — тесты из Task 7 (`TestAttemptChronicle`,
+      в том числе `test_every_attempt_without_a_page_leaves_exactly_one_line`
+      и `test_the_last_attempt_is_in_the_log_too_and_promises_no_retry`)
+- [x] в логе таска нет ничего из тела ответа, кроме `code` и `message`, и ничего
       из тела запроса, кроме `offset` — тест границы канала из Task 7
-- [ ] схема события Loki осталась версии 2, набор ключей не изменился —
-      `test_event_carries_the_full_schema_key_set` (`:2014`) и
-      `test_the_key_set_is_the_same_whatever_happened` (`:2021`)
-- [ ] запустить полный набор: `.venv/bin/pytest -q`
+      (`TestWhatTheTaskLogIsAllowedToCarry::test_nothing_but_the_code_and_the_message_leaves_the_body`)
+- [x] схема события Loki осталась версии 2, набор ключей не изменился —
+      `test_event_carries_the_full_schema_key_set` и
+      `test_the_key_set_is_the_same_whatever_happened`
+- [x] запустить полный набор: `.venv/bin/pytest -q` — 505 passed
 
 ### Task 10: [Final] Документация
 
