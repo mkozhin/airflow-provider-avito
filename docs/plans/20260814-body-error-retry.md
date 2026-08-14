@@ -633,51 +633,51 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] в `_summarize_calls` различить отсутствие ключа `calls` и его ложное
+- [x] в `_summarize_calls` различить отсутствие ключа `calls` и его ложное
       значение: первое даёт `"calls_absent"`, второе остаётся `"dict"`
-- [ ] вернуть признак пригодности вызывающему: `_classify_ok_body` отдаёт
+- [x] вернуть признак пригодности вызывающему: `_classify_ok_body` отдаёт
       `calls_shape_ok`, и ветка непригодного тела читает это значение, а не
       `event[...]`
-- [ ] добавить ветку непригодного тела: при `calls_shape_ok is not True` —
+- [x] добавить ветку непригодного тела: при `calls_shape_ok is not True` —
       `AirflowException` с текстом, называющим `payload_kind`
-- [ ] обновить формулировки, ставшие ложными: докстроки `_summarize_calls`
+- [x] обновить формулировки, ставшие ложными: докстроки `_summarize_calls`
       (`avito.py:241,245`), `_reads_as_empty_page` (`avito.py:226-237`),
       `_classify_ok_body` (`avito.py:566-571`) и заголовочный комментарий
       `tests/test_hook.py:998`
-- [ ] обновить `TestSummarizeCalls.test_missing_calls_key` (`:1009`):
+- [x] обновить `TestSummarizeCalls.test_missing_calls_key` (`:1009`):
       `{"result": {}}` и `{}` теперь дают `"calls_absent"`
-- [ ] обновить `TestSummarizeCalls.test_payload_kind_is_a_bounded_label`
+- [x] обновить `TestSummarizeCalls.test_payload_kind_is_a_bounded_label`
       (`:1046`): допустимых меток стало пять
-- [ ] обновить имя и докстроку `test_empty_calls_value_reads_as_an_empty_page`
+- [x] обновить имя и докстроку `test_empty_calls_value_reads_as_an_empty_page`
       (`:1013`): такое тело до `get_calls` больше не доходит
-- [ ] добавить тест, разделяющий `{"calls": None}` (`"dict"`) и `{}`
+- [x] добавить тест, разделяющий `{"calls": None}` (`"dict"`) и `{}`
       (`"calls_absent"`)
-- [ ] обновить `test_missing_calls_key_is_empty_shape` (`:2098`): все три тела
+- [x] обновить `test_missing_calls_key_is_empty_shape` (`:2098`): все три тела
       дают `AirflowException` и `outcome="empty_shape"`, при этом `payload_kind`
       различается — `"calls_absent"` для `{}` и `{"result": {}}`, `"dict"` для
       `{"calls": None}`
-- [ ] обновить `test_non_empty_non_list_calls_is_reported_but_body_is_returned`
+- [x] обновить `test_non_empty_non_list_calls_is_reported_but_body_is_returned`
       (`:2114`), `test_non_dict_result_is_reported_but_body_is_returned`
       (`:2127`), `test_null_element_in_calls_is_reported_but_body_is_returned`
       (`:2137`) — теперь `AirflowException`, `payload_kind` прежний
-- [ ] обновить `test_non_dict_body_is_unexpected_error` (`:2227`): тело больше не
+- [x] обновить `test_non_dict_body_is_unexpected_error` (`:2227`): тело больше не
       возвращается вызывающему, попытка падает с `AirflowException` — вернуть в
       тест ожидание исключения и `event["exception_type"]`; `outcome` остаётся
       `"unexpected_error"`
-- [ ] обновить строки `empty_shape_on_the_first_page` (`:3131`),
+- [x] обновить строки `empty_shape_on_the_first_page` (`:3131`),
       `empty_shape_past_the_first_page` (`:3142`) и `unexpected_error` (`:3213`)
       в таблице `_LEVEL_AND_BODY`: поле `raises` перестаёт быть `None` /
       `AttributeError`
-- [ ] переписать `TestSummarizeCallsTracksGetCalls` (`:3503`): класс проверял
+- [x] переписать `TestSummarizeCallsTracksGetCalls` (`:3503`): класс проверял
       согласие двух разборов на `_UNWRAP_BODIES` (`:3482`), теперь проверяет, что
       тело с `calls_shape_ok is False` до `get_calls` не доходит; обновить
       докстроку класса и ожидание `payload_kind` в else-ветке (`:3540`)
-- [ ] переписать `test_pagination_cut_short_is_an_error_carrying_the_body_that_cut_it`
+- [x] переписать `test_pagination_cut_short_is_an_error_carrying_the_body_that_cut_it`
       (`:3657`): оборванная пагинация больше не отдаёт частичный результат —
       прогон падает, событие по-прежнему несёт тело
-- [ ] написать тест, что `{"result":{"calls":[]}}` возвращается без пауз и с
+- [x] написать тест, что `{"result":{"calls":[]}}` возвращается без пауз и с
       `outcome="success"` — зелёный ноль сохраняется
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 6
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 6
 
 ### Task 6: Уровень события для `api_error`
 

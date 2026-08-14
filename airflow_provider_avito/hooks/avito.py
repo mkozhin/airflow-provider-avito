@@ -258,12 +258,12 @@ def _truncate(value: str, limit: int = _TEXT_LIMIT, *, suffix: str = "…") -> s
 
 
 def _reads_as_empty_page(calls: object) -> bool:
-    """Whether ``get_calls`` reads this ``calls`` value as an empty page.
+    """Whether a falsy ``calls`` value is what stopped the body from matching.
 
-    Its ``payload.get("calls") or []`` substitutes an empty page for a falsy
-    value and keeps a truthy one, iterating it record by record.  A value whose
-    own ``__bool__`` raises makes that line raise as well, which is the loud
-    half, so it is reported as such.  Never raises.
+    Separates a present-but-empty ``calls`` from a value that is neither a list
+    nor empty, so the label says which of the two the body carried.  A value
+    whose own ``__bool__`` raises is the loud half and is reported as such.
+    Never raises.
     """
     try:
         return not calls
@@ -272,37 +272,41 @@ def _reads_as_empty_page(calls: object) -> bool:
 
 
 def _summarize_calls(data: object) -> tuple[int | None, bool, str]:
-    """Return (calls_count, shape_ok, payload_kind) for a raw body — diagnostics only.
+    """Return (calls_count, shape_ok, payload_kind) for a raw body.
 
     Mirrors the unwrapping ``get_calls`` performs: both the documented
     ``{"calls": [...]}`` shape and the ``{"result": {"calls": [...]}}`` shape
-    Avito returns in practice. Never raises and never influences control flow.
+    Avito returns in practice.  Never raises.
 
-    ``shape_ok=False`` when the unwrapped payload isn't a dict, ``calls`` is
-    absent/not a list, or any element of ``calls`` isn't itself a dict.
-    ``calls_count`` is None whenever there is no list to count.
+    ``shape_ok=True`` names the one body an export may go on reading: ``calls``
+    is a list and every element of it is a dict.  Anything else — an unwrapped
+    payload that isn't a dict, an absent or non-list ``calls``, a list holding
+    a non-dict — answers ``False``, and :meth:`AvitoHook._make_request` ends the
+    attempt on that answer.  ``calls_count`` is None whenever there is no list
+    to count.
 
-    ``payload_kind`` is a bounded label naming the level at which the body
-    stopped matching the expected shape:
+    ``payload_kind`` stays purely descriptive: it is a bounded label naming the
+    level at which the body stopped matching, not the decision taken on it.
 
-    * ``"dict"`` — get_calls unwraps the body and reaches ``calls``; an absent,
-      null or otherwise empty ``calls`` is an empty page to it.
+    * ``"dict"`` — the body unwraps to a dict holding ``calls``, whether that
+      value is the list it promises or an empty one of another type.
+    * ``"calls_absent"`` — the unwrapped payload has no ``calls`` key at all.
     * ``"calls_non_list"`` — ``calls`` holds a non-empty value that is not a
-      list; get_calls keeps that value and iterates it.
+      list.
     * ``"result_non_dict"`` — ``result`` holds something other than a dict.
     * ``"non_dict"`` — the body itself isn't a dict.
 
-    A run ends red on the last three, and also on ``"dict"`` with
-    ``shape_ok=False`` and a non-None ``calls_count`` — a ``calls`` list
-    holding non-dicts, which get_calls iterates until an element raises. The
-    quiet zero is ``"dict"`` with ``calls_count=None``, and a well-formed page
-    is ``"dict"`` with ``shape_ok=True``; both leave the task green.
+    A well-formed page, including the empty one that means "no calls in this
+    period", is ``"dict"`` with ``shape_ok=True``; it is the only combination
+    that leaves the task green.
     """
     if not isinstance(data, dict):
         return None, False, "non_dict"
     payload = data.get("result", data)
     if not isinstance(payload, dict):
         return None, False, "result_non_dict"
+    if "calls" not in payload:
+        return None, False, "calls_absent"
     calls = payload.get("calls")
     if not isinstance(calls, list):
         return None, False, "dict" if _reads_as_empty_page(calls) else "calls_non_list"
@@ -644,12 +648,14 @@ def _new_event(
     }
 
 
-def _classify_ok_body(event: dict, data: object) -> None:
-    """Describe an HTTP-200 body on *event*: counts, shape and the outcome so far.
+def _classify_ok_body(event: dict, data: object) -> bool:
+    """Describe an HTTP-200 body on *event* and answer whether it may be read.
 
-    Runs before the caller reads anything out of the body, so the attempt is
-    already classified when a non-dict body makes ``data.get`` raise.  Mutates
-    the event only — it never raises and never decides anything.
+    Fills in counts, shape and the outcome so far, and returns the same
+    ``calls_shape_ok`` the event receives.  The caller decides on the returned
+    value rather than on ``event["calls_shape_ok"]``: reading the event back
+    would make the diagnostics schema part of the export's behaviour, so that
+    editing the set of fields would edit what the provider does.  Never raises.
     """
     (
         event["calls_count"],
@@ -661,9 +667,10 @@ def _classify_ok_body(event: dict, data: object) -> None:
     else:
         # `success` covers a well-formed page (including an empty one, meaning
         # "no calls in this period"); `empty_shape` flags a body in which no
-        # `calls` list of dicts was recognised, and `payload_kind` says whether
-        # get_calls reads it as an empty page or fails on it.
+        # `calls` list of dicts was recognised, and `payload_kind` names the
+        # level at which it stopped matching.
         event["outcome"] = "success" if event["calls_shape_ok"] else "empty_shape"
+    return event["calls_shape_ok"]
 
 
 def _stamp_duration(event: dict, started: float) -> None:
@@ -892,7 +899,13 @@ class AvitoHook(BaseHook):
         An HTTP-200 body is asked two questions in order: does it carry an
         error, and is its ``calls`` the list it promises.  :func:`_find_error`
         answers the first one, knowing the three shapes Avito writes a refusal
-        into.
+        into; :func:`_classify_ok_body` answers the second.
+
+        Only a body that answers the second question with a list of dicts —
+        the empty list of a period without calls included — is returned to the
+        caller.  Every other one raises ``AirflowException`` naming the
+        ``payload_kind`` that describes it, so a zero the provider could not
+        read is never handed on as a zero the API reported.
 
         The code that comes with the error decides the fate of the attempt.  A
         code from :data:`_AUTH_ERROR_CODES` raises ``_AvitoAuthError``, so the
@@ -999,7 +1012,7 @@ class AvitoHook(BaseHook):
                         event["exception_message"] = _decoder_position(e)
                         raise  # bare re-raise: the caller sees the same exception
 
-                    _classify_ok_body(event, data)
+                    calls_shape_ok = _classify_ok_body(event, data)
 
                     error = _find_error(data)
                     if error is not None:
@@ -1025,6 +1038,15 @@ class AvitoHook(BaseHook):
                         # backend and spent the quota, so the wait is the
                         # rate-limit window rather than a rung of the ladder.
                         retry_delay = _RATE_LIMIT_DELAY
+                    elif calls_shape_ok is not True:
+                        # No `calls` list of dicts was recognised, so there is
+                        # no page to hand on. Ending the attempt here is what
+                        # keeps a zero from an unreadable answer apart from the
+                        # zero of a period without calls.
+                        raise AirflowException(
+                            f"Avito API returned HTTP-200 with no readable calls "
+                            f"(payload_kind={event['payload_kind']})"
+                        )
                     else:
                         return data
 

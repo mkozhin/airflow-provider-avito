@@ -1046,7 +1046,7 @@ class TestGetCredentialsSanitization:
 
 
 # ---------------------------------------------------------------------------
-# Test _summarize_calls (diagnostics only — never influences control flow)
+# Test _summarize_calls (its `shape_ok` decides whether the export goes on)
 # ---------------------------------------------------------------------------
 
 
@@ -1058,15 +1058,25 @@ class TestSummarizeCalls:
         assert _summarize_calls({"result": {"calls": []}}) == (0, True, "dict")
 
     def test_missing_calls_key(self):
-        assert _summarize_calls({"result": {}}) == (None, False, "dict")
-        assert _summarize_calls({}) == (None, False, "dict")
+        assert _summarize_calls({"result": {}}) == (None, False, "calls_absent")
+        assert _summarize_calls({}) == (None, False, "calls_absent")
 
-    def test_empty_calls_value_reads_as_an_empty_page(self):
-        """get_calls substitutes an empty page for a falsy `calls`, so it is `dict`."""
+    def test_empty_calls_value_is_a_key_that_is_there(self):
+        """A falsy `calls` is a present key, so the label stays `dict`.
+
+        Such a body carries no list of records either, so the attempt ends on
+        it and it never reaches `get_calls`; the label says which of the two
+        ways the shape failed, not what happens next.
+        """
         assert _summarize_calls({"calls": None}) == (None, False, "dict")
         assert _summarize_calls({"calls": ""}) == (None, False, "dict")
         assert _summarize_calls({"calls": {}}) == (None, False, "dict")
         assert _summarize_calls({"calls": 0}) == (None, False, "dict")
+
+    def test_an_absent_calls_key_is_told_from_a_falsy_one(self):
+        """Two bodies, both unreadable, distinguished by which half failed."""
+        assert _summarize_calls({})[2] == "calls_absent"
+        assert _summarize_calls({"calls": None})[2] == "dict"
 
     def test_non_empty_calls_that_is_not_a_list(self):
         """get_calls keeps such a value and fails on its elements — its own label."""
@@ -1095,7 +1105,7 @@ class TestSummarizeCalls:
         assert _summarize_calls({"calls": [{"id": 1}, "x"]}) == (2, False, "dict")
 
     def test_payload_kind_is_a_bounded_label(self):
-        """payload_kind is one of four constants, never derived from the body."""
+        """payload_kind is one of five constants, never derived from the body."""
         bodies = [
             {"calls": [{"id": 1}]},
             {"result": {"calls": []}},
@@ -1113,7 +1123,13 @@ class TestSummarizeCalls:
             {"calls": ["leaked-value"]},
         ]
         kinds = {_summarize_calls(body)[2] for body in bodies}
-        assert kinds <= {"dict", "calls_non_list", "result_non_dict", "non_dict"}
+        assert kinds <= {
+            "dict",
+            "calls_absent",
+            "calls_non_list",
+            "result_non_dict",
+            "non_dict",
+        }
 
     def test_never_raises_on_odd_values(self):
         class Weird:
@@ -2289,30 +2305,33 @@ class TestMakeRequestEventOutcomes:
         assert event["calls_shape_ok"] is True
 
     @pytest.mark.parametrize(
-        "body", [{}, {"result": {}}, {"calls": None}], ids=["empty", "wrapped", "null"]
+        "body, kind",
+        [({}, "calls_absent"), ({"result": {}}, "calls_absent"), ({"calls": None}, "dict")],
+        ids=["empty", "wrapped", "null"],
     )
-    def test_missing_calls_key_is_empty_shape(self, body):
+    def test_missing_calls_key_is_empty_shape(self, body, kind):
+        """No list of records means no page: the attempt ends instead of returning one."""
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, body)):
-            result = hook._make_request("tok", 0, _DT_FROM)
-        assert result == body
+            with pytest.raises(AirflowException, match="no readable calls"):
+                hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "empty_shape"
         assert event["calls_count"] is None
         assert event["calls_shape_ok"] is False
-        assert event["payload_kind"] == "dict"
+        assert event["payload_kind"] == kind
 
     @pytest.mark.parametrize(
         "body",
         [{"calls": "abc"}, {"calls": {"1": {"id": 1}}}, {"result": {"calls": 5}}],
         ids=["string", "dict", "wrapped_int"],
     )
-    def test_non_empty_non_list_calls_is_reported_but_body_is_returned(self, body):
-        """The event separates such a page from a quiet empty one: get_calls fails on it."""
+    def test_non_empty_non_list_calls_ends_the_attempt(self, body):
+        """The event separates such a page from a quiet empty one, and neither is returned."""
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, body)):
-            result = hook._make_request("tok", 0, _DT_FROM)
-        assert result == body
+            with pytest.raises(AirflowException, match="no readable calls"):
+                hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "empty_shape"
         assert event["payload_kind"] == "calls_non_list"
@@ -2320,26 +2339,44 @@ class TestMakeRequestEventOutcomes:
         assert event["calls_shape_ok"] is False
 
     @pytest.mark.parametrize("body", [{"result": None}, {"result": []}], ids=["null", "list"])
-    def test_non_dict_result_is_reported_but_body_is_returned(self, body):
+    def test_non_dict_result_ends_the_attempt(self, body):
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, body)):
-            result = hook._make_request("tok", 0, _DT_FROM)
-        assert result == body
+            with pytest.raises(AirflowException, match="no readable calls"):
+                hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "empty_shape"
         assert event["payload_kind"] == "result_non_dict"
         assert event["calls_shape_ok"] is False
 
-    def test_null_element_in_calls_is_reported_but_body_is_returned(self):
+    def test_null_element_in_calls_ends_the_attempt(self):
         hook = _make_hook_with_loki()
         body = {"calls": [None]}
         with patch("requests.post", return_value=_mock_response(200, body)):
-            result = hook._make_request("tok", 0, _DT_FROM)
-        assert result == body
+            with pytest.raises(AirflowException, match="no readable calls"):
+                hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "empty_shape"
         assert event["calls_count"] == 1
         assert event["calls_shape_ok"] is False
+
+    @pytest.mark.parametrize(
+        "body",
+        [{"calls": []}, {"result": {"calls": []}}],
+        ids=["flat", "wrapped"],
+    )
+    def test_a_period_without_calls_stays_green_and_unpaused(self, body):
+        """The one zero that is an answer, not a failure: returned, no pause, `success`."""
+        hook = _make_hook_with_loki()
+        with patch("time.sleep") as sleep:
+            with patch("requests.post", return_value=_mock_response(200, body)):
+                result = hook._make_request("tok", 0, _DT_FROM)
+        assert result == body
+        sleep.assert_not_called()
+        event = _only_event(hook)
+        assert event["outcome"] == "success"
+        assert event["calls_count"] == 0
+        assert event["calls_shape_ok"] is True
 
     def test_api_error(self):
         hook = _make_hook_with_loki()
@@ -2468,16 +2505,18 @@ class TestMakeRequestEventOutcomes:
     def test_non_dict_body_is_unexpected_error(self):
         """A body that is not a dict is classified before anyone reads it.
 
-        The label names the level at which it stopped matching, and the run ends
-        red on it: ``get_calls`` unwraps such a body with ``AttributeError``.
+        The label names the level at which it stopped matching, and the attempt
+        ends where it is read, with an exception that says so.
         """
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, ["a", "b"])):
-            hook._make_request("tok", 0, _DT_FROM)
+            with pytest.raises(AirflowException, match="no readable calls"):
+                hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "unexpected_error"
         assert event["calls_shape_ok"] is False
         assert event["payload_kind"] == "non_dict"
+        assert event["exception_type"] == "AirflowException"
 
     def test_auth_error(self):
         hook = _make_hook_with_loki()
@@ -3486,7 +3525,7 @@ _LEVEL_AND_BODY = [
         outcome="empty_shape",
         level="error",
         body_travels=True,
-        raises=None,
+        raises=AirflowException,
     ),
     _Case(
         id="empty_shape_past_the_first_page",
@@ -3497,7 +3536,7 @@ _LEVEL_AND_BODY = [
         outcome="empty_shape",
         level="error",
         body_travels=True,
-        raises=None,
+        raises=AirflowException,
     ),
     _Case(
         id="api_error",
@@ -3569,8 +3608,7 @@ _LEVEL_AND_BODY = [
         outcome="unexpected_error",
         level="error",
         body_travels=True,
-        # The body reaches the caller and `get_calls` fails unwrapping it.
-        raises=None,
+        raises=AirflowException,
     ),
     _Case(
         id="network_error",
@@ -3853,46 +3891,39 @@ _UNWRAP_BODIES = [
 
 
 class TestSummarizeCallsTracksGetCalls:
-    """`_summarize_calls` describes the page `get_calls` actually reads.
+    """A body `_summarize_calls` calls unreadable never reaches `get_calls`.
 
-    The two unwrap the response independently, so this pins them to the same
-    answer: a divergence would keep the diagnostics reporting counts for a shape
-    the export no longer sees that way, and nothing else would fail.
+    `_make_request` decides on that same answer, so the two cannot drift apart
+    into a state where the diagnostics report one shape and the export reads
+    another: every body whose `calls_shape_ok` is False ends the run instead.
     """
 
     @pytest.mark.parametrize(
         "body", [b for _, b in _UNWRAP_BODIES], ids=[i for i, _ in _UNWRAP_BODIES]
     )
-    def test_event_describes_the_page_get_calls_read(self, body):
+    def test_an_unreadable_body_never_reaches_get_calls(self, body):
         hook = _make_hook_with_loki(login="acct")
         hook._token = "tok"
         hook._get_credentials = MagicMock(return_value=("cid", "csec"))
         pages = [_mock_response(200, body), _mock_response(200, {"calls": []})]
+        shape_ok = _summarize_calls(body)[1]
 
         with patch("requests.post", side_effect=pages):
-            try:
-                collected = hook.get_calls("2026-06-09", "2026-06-09")
-            except (AttributeError, TypeError):
-                collected = None
+            with patch("time.sleep"):
+                if shape_ok:
+                    collected = hook.get_calls("2026-06-09", "2026-06-09")
+                else:
+                    with pytest.raises(AirflowException, match="no readable calls"):
+                        hook.get_calls("2026-06-09", "2026-06-09")
+                    collected = None
 
         event = _events(hook)[0]
+        assert event["calls_shape_ok"] is shape_ok
         if collected is None:
-            # get_calls cannot read a page out of this body, and the event says so:
-            # either the label names the level that failed, or a recognised `calls`
-            # list turned out to hold non-dicts.
-            assert event["payload_kind"] in (
-                "non_dict",
-                "result_non_dict",
-                "calls_non_list",
-            ) or (event["calls_shape_ok"] is False and event["calls_count"] is not None)
-            # The quiet zero stays distinguishable: it is the one combination this
-            # branch never produces.
-            assert not (event["payload_kind"] == "dict" and event["calls_count"] is None)
+            assert event["outcome"] in ("empty_shape", "unexpected_error")
         else:
             assert event["payload_kind"] == "dict"
-            # `calls_count` is None where no list was recognised — get_calls reads
-            # such a body as an empty page.
-            assert (event["calls_count"] or 0) == len(collected)
+            assert event["calls_count"] == len(collected)
 
 
 # ---------------------------------------------------------------------------
@@ -4006,17 +4037,19 @@ class TestAWholeRunThroughGetCalls:
         assert expired["request_headers"]["Authorization"] == _MASKED_JWT
         assert terminator["request_headers"]["Authorization"] == _MASKED_JWT_2
 
-    def test_pagination_cut_short_is_an_error_carrying_the_body_that_cut_it(self):
-        """The quiet failure: the export returns what it has and the event says why."""
+    def test_pagination_cut_short_ends_the_run_and_carries_the_body_that_cut_it(self):
+        """A page nobody can read ends the export: a partial file would look complete."""
         responses = [
             _mock_response(200, _page(_PAGE_LIMIT)),
             _mock_response(200, _marked({"result": {}})),
         ]
+        hook = _make_hook_with_loki_and_token(login="acct")
 
-        hook, collected = _run_get_calls(responses)
+        with patch("requests.post", side_effect=responses):
+            with patch("time.sleep"):
+                with pytest.raises(AirflowException, match="no readable calls"):
+                    hook.get_calls("2026-06-09", "2026-06-09")
 
-        # The run keeps the records it did read, exactly as it always has.
-        assert len(collected) == _PAGE_LIMIT
         first, cut_short = _events(hook)
         assert (first["outcome"], first["level"]) == ("success", "info")
         assert cut_short["outcome"] == "empty_shape"
