@@ -412,6 +412,29 @@ def _describe_error(code: int | None, message: str | None) -> str:
     return head or message or "no code and no message"
 
 
+def _describe_response_error(resp: object) -> str | None:
+    """Read the refusal a non-200 answer carries, or ``None`` when there is none.
+
+    The body goes through the same :func:`_find_error` as an HTTP-200 one, so an
+    exception raised for a 4xx tells the failure in the same parsed terms as the
+    line an attempt logs: the code with its reading and the server's message.
+    An answer that names no error this way — HTML from a proxy, an empty answer,
+    a ``json()`` that raises — is described by its status alone, which is what
+    ``None`` stands for here.
+
+    Never raises.  It runs with the branch's own exception about to be built, so
+    a body that refuses to be read must leave both the type of that exception
+    and the reason for it exactly as they are.
+    """
+    try:
+        error = _find_error(resp.json())
+        if error is None:
+            return None
+        return _describe_error(*_summarize_error(error))
+    except Exception:
+        return None
+
+
 def _attempt_reason(event: dict) -> str:
     """Read a finished attempt as the phrase naming why it failed.
 
@@ -762,10 +785,11 @@ def _record_rate_limit(event: dict, resp: requests.Response) -> None:
 def _record_exception(event: dict, exc: BaseException) -> None:
     """Stamp the exception's type onto *event*, keeping the first one recorded.
 
-    Only the type: exception texts reaching this point are assembled for a human
-    reading the task log, and they embed the API's ``error`` object, a slice of
-    the raw response body, or — for network failures — the environment's proxy
-    URL, credentials included.  The event describes the same failure through
+    Only the type: an exception text reaching this point is assembled for a
+    human reading the task log, and it carries the server's own ``message``,
+    which the server is free to quote a token back into, or — for a network
+    failure — the environment's proxy URL, credentials included.  The event
+    describes the same failure through
     fields it builds itself: ``error_code`` and ``error_message`` from the API's
     ``error`` object, ``response_body`` from a bounded slice of the answer with
     the token cut out, and the type alone for a network failure, where there is
@@ -1151,9 +1175,10 @@ class AvitoHook(BaseHook):
                         )
                 else:
                     event["outcome"] = "http_error"
+                    refusal = _describe_response_error(resp)
                     raise AirflowException(
-                        f"Avito API error {resp.status_code} for {_CALLS_URL}: "
-                        f"{resp.text[:200]}"
+                        f"Avito API error {resp.status_code} for {_CALLS_URL}"
+                        + (f": {refusal}" if refusal else "")
                     )
             except BaseException as e:
                 # Safety net: record what escaped, then let the original exception

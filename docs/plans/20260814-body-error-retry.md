@@ -743,23 +743,23 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] заменить в исключении ветки `http_error` (`avito.py:917-920`) срез
+- [x] заменить в исключении ветки `http_error` (`avito.py:917-920`) срез
       `resp.text[:200]` на разбор тем же `_find_error`; при неразбираемом теле в
       сообщение идёт только HTTP-статус
-- [ ] сохранить начало текста — `Avito API error {status} for {url}`: по нему
+- [x] сохранить начало текста — `Avito API error {status} for {url}`: по нему
       ищет `tests/test_hook.py:3330` (`match="Avito API error 400"`)
-- [ ] обернуть разбор так, чтобы ни отказ `json()`, ни отказ `_find_error` не
+- [x] обернуть разбор так, чтобы ни отказ `json()`, ни отказ `_find_error` не
       меняли тип и причину исходного `AirflowException`
-- [ ] обновить докстроку `_record_exception` (`avito.py:585-599`): она
+- [x] обновить докстроку `_record_exception` (`avito.py:585-599`): она
       утверждает, что тексты исключений несут объект `error` целиком и срез тела
-- [ ] переписать контракт чтения тела в `TestBodyIsReadOnlyForAnEventThatTravels`
+- [x] переписать контракт чтения тела в `TestBodyIsReadOnlyForAnEventThatTravels`
       (`:2860`): счётчики `_ResponseSpy` не видят `json()`, поэтому утверждение
       `:2889` о `body_reads` и докстрока `:2865` («the only branch that touches
       `.text` on its own is 4xx») приводятся к новому положению дел
-- [ ] написать тесты: `400` с распознанным `error` (код и расшифровка в
+- [x] написать тесты: `400` с распознанным `error` (код и расшифровка в
       сообщении), `400` с HTML-телом (только статус), `400` с телом, чей
       `json()` бросает (только статус, тип исключения прежний)
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 9
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 9
 
 ### Task 9: Приёмочный гейт
 

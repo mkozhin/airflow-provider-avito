@@ -18,6 +18,7 @@ from airflow_provider_avito.hooks.avito import (
     CALL_FIELDS,
     _AUTH_ERROR_CODES,
     _BODY_LIMIT,
+    _CALLS_URL,
     _ERROR_CODE_MEANINGS,
     _FATAL_ERROR_CODES,
     _OUTCOME_UNKNOWN,
@@ -3269,7 +3270,11 @@ class TestBodyIsReadOnlyForAnEventThatTravels:
     """The body is read where the event is pushed, and nowhere else."""
 
     def test_diagnostics_off_leaves_the_body_alone(self):
-        """A success path: the only branch that touches `.text` on its own is 4xx."""
+        """A success path: `.text` and `.content` belong to diagnostics alone.
+
+        Every branch that reads a body for its own purposes goes through
+        `.json()`, so with no sink configured the raw answer is never touched.
+        """
         hook = _make_hook()
         assert hook._loki is None
         resp = _ResponseSpy(200, {"calls": [_sample_call()]})
@@ -3313,10 +3318,10 @@ class TestBodyIsReadOnlyForAnEventThatTravels:
                         hook._make_request("tok", 0, _DT_FROM)
 
         assert not hook._loki.enabled
-        # `.text[:200]` for the exception message is read either way, one read
-        # each; `.content` is what the event's body costs, and only the attempt
-        # whose event travels pays it.
-        assert (first.body_reads - first.content_reads, second.body_reads) == (1, 1)
+        # `.content` is what the event's body costs, and only the attempt whose
+        # event travels pays it; the 4xx exception message is parsed out of
+        # `.json()`, so it adds no raw read to either attempt.
+        assert (first.body_reads - first.content_reads, second.body_reads) == (0, 0)
         assert first.content_reads > 0
         assert second.content_reads == 0
 
@@ -3339,6 +3344,51 @@ class TestBodyIsReadOnlyForAnEventThatTravels:
         assert first["response_body"] == body
         assert second["outcome"] == "network_error"
         assert second["response_body"] is None
+
+
+class TestTheHttpErrorBranchTellsTheRefusalItGot:
+    """A 4xx says what the server refused, in the same parsed terms as any other attempt."""
+
+    def test_a_recognised_error_reaches_the_message_as_code_and_text(self):
+        hook = _make_hook()
+        body = _body_error(1001, "поле dateTimeFrom обязательно")
+        body["result"]["marker"] = "MARK-4XX"
+
+        with patch("requests.post", return_value=_mock_response(400, body)):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert str(excinfo.value) == (
+            f"Avito API error 400 for {_CALLS_URL}: "
+            "code 1001 (ошибка валидации): поле dateTimeFrom обязательно"
+        )
+        # Only the parsed fields travel: the rest of the body stays behind.
+        assert "MARK-4XX" not in str(excinfo.value)
+
+    def test_a_body_naming_no_error_leaves_the_message_with_its_status(self):
+        """An HTML page from a proxy names no code, so there is nothing to add."""
+        hook = _make_hook()
+        resp = _ResponseSpy(400, "<html><body>502 Bad Gateway</body></html>")
+
+        with patch("requests.post", return_value=resp):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert str(excinfo.value) == f"Avito API error 400 for {_CALLS_URL}"
+        assert resp.body_reads == 0
+
+    def test_a_body_that_refuses_to_be_read_changes_neither_type_nor_cause(self):
+        hook = _make_hook_with_loki()
+        resp = _ResponseSpy(400, json_error=ValueError("no JSON here"))
+
+        with patch("requests.post", return_value=resp):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._make_request("tok", 0, _DT_FROM)
+
+        assert str(excinfo.value) == f"Avito API error 400 for {_CALLS_URL}"
+        event = _only_event(hook)
+        assert event["outcome"] == "http_error"
+        assert event["exception_type"] == "AirflowException"
 
 
 #: Sits in the answers of the cases that expect a body, so the assertion reads
