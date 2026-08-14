@@ -80,7 +80,7 @@ Some refusals arrive inside an HTTP 200: `{"result": {"error": {"code": 1003, "m
 - **Raised at once** — `1000`, `1001`, `1004`, `400`, `404`. The server refuses the request itself, and a repeat brings back the same answer.
 - **Sent through a token refresh** — `1002` and `401`, the two spellings of a refused authorization. The token is refreshed and the request repeated once, exactly as after an HTTP 401, and without a pause.
 
-**A zero is never green when it came from a failure.** A body the provider cannot read a `calls` list of dicts out of — an error object, a missing `calls`, `calls: null`, `{"calls": "abc"}`, `{"result": null}`, `{"calls": [null]}` — fails the task with an `AirflowException` naming what the body held instead. A period that really holds no calls, `{"result": {"calls": []}}`, stays green and writes no file, exactly as before.
+**A zero is never green when it came from a failure.** A body the provider cannot read a `calls` list of dicts out of — an error object, a missing `calls`, `calls: null`, `{"calls": "abc"}`, `{"result": null}`, `{"calls": [null]}`, or a body that is not an object at all (`["a", "b"]`) — fails the task with an `AirflowException` naming what the body held instead: `no readable calls (payload_kind=dict, calls_count=1)`. A period that really holds no calls, `{"result": {"calls": []}}`, stays green and writes no file, exactly as before.
 
 **Every unsuccessful attempt leaves one line in the task log**, the last one included, so a minute of waiting reads as a chronicle rather than as a silence:
 
@@ -91,7 +91,13 @@ Avito callsByTime offset=0: attempt 3/4 failed — HTTP 502. Retrying in 4 s
 Avito callsByTime offset=0: attempt 4/4 failed — HTTP 200, code 1003 (внутренняя ошибка Avito): не удалось получить данные о звонках: …
 ```
 
-`Retrying in N s` appears only where a pause really follows, which is how the final attempt reads as final. The line carries parsed fields only — the HTTP status, the error code with its reading, the server's `message` bounded to 300 characters, and the page's `offset`. The raw answer belongs to the other channel: it travels in the diagnostic event, if one is configured, never in the task log.
+`Retrying in N s` appears only where a pause really follows, which is how the final attempt reads as final. The line carries parsed fields only — the HTTP status, the error code with its reading, the server's `message` bounded to 300 characters, and the page's `offset`. The raw answer belongs to the other channel: it travels in the diagnostic event, if one is configured, never in the task log. The same holds for the token request, whose refusal is told by its status alone.
+
+The other minute a run can spend in silence is the one between two full pages, and it is announced as well:
+
+```
+Avito callsByTime: full page collected, waiting 62 s before offset=1000
+```
 
 ### Snapshot versioning (`add_snapshot_ts`)
 
@@ -151,7 +157,7 @@ When `add_snapshot_ts=True` and `output_format="json"`, a 19th field is added to
 
 ## Request diagnostics in Loki (`loki_conn_id`)
 
-Optional, off by default. With `loki_conn_id` set, the operator emits one diagnostic event per HTTP attempt against the Avito `callsByTime` endpoint — retries and the request repeated after a 401 token refresh each count as an attempt — to a [Loki](https://grafana.com/docs/loki/latest/) instance. An event describes how the attempt went (severity, outcome, timing, HTTP status, the shape of the raw page), the request as it went out, and — for every attempt whose answer was not intelligible — the raw response body, so a past run can be explained afterwards in Grafana. **Read [Content policy](#content-policy) before turning this on: on an anomalous answer the response body travels as it came, and the body is treated as arbitrary sensitive data.**
+Optional, off by default. With `loki_conn_id` set, the operator emits one diagnostic event per HTTP attempt against the Avito `callsByTime` endpoint — retries and the request repeated after a refused authorization each count as an attempt — to a [Loki](https://grafana.com/docs/loki/latest/) instance. An event describes how the attempt went (severity, outcome, timing, HTTP status, the shape of the raw page), the request as it went out, and — for every attempt whose answer was not intelligible — the raw response body, so a past run can be explained afterwards in Grafana. **Read [Content policy](#content-policy) before turning this on: on an anomalous answer the response body travels as it came, and the body is treated as arbitrary sensitive data.**
 
 Turning diagnostics on does not change the export: the same files, the same operator return value, the same exceptions with the same types and messages. A Loki outage cannot fail the task — the first push failure logs one WARNING and disables diagnostics for the rest of the run. The one cost is wall-clock: the push is synchronous, with a 2 s connect timeout and a 3 s read timeout, so an unresponsive Loki holds an attempt for about 5 s — once, before diagnostics switch themselves off. The read half bounds the quiet between received bytes rather than the whole exchange, so a Loki answering in a slow dribble can hold an attempt longer than that; only the response status is used, and the body is never downloaded. What diagnostics never absorb is the task being stopped: an `execution_timeout` firing or a SIGTERM arriving while a push is in flight interrupts the task there and then, exactly as it does with diagnostics off. A stop that arrives earlier, during the Avito request itself, cancels the push instead of being held for it, so the interrupted attempt goes unreported and the task ends as promptly as it would with diagnostics off. A stop during the pause before a retry arrives later than that attempt's push — the pause runs after it — so it leaves the event sent and prevents the next attempt.
 
@@ -213,8 +219,8 @@ Outside an operator, the same client can be handed to the hook directly: `AvitoH
 | `level` | Severity of the attempt: `info`, `warn` or `error` — see [Severity](#severity-level) below |
 | `account_id` | The cabinet whose calls are being collected, as stamped onto output records |
 | `offset`, `date_time_from` | Request parameters of the paginated page |
-| `attempt`, `max_attempts` | Retry counters for one page request: `attempt` counts from 1 up to `max_attempts` as 429/5xx responses are retried. The request repeated after a 401 token refresh starts its own count, and a 401 can arrive on any attempt of either call, so `after_token_refresh` — not the counter — is what tells the two apart |
-| `after_token_refresh` | `true` on the request repeated after a 401 token refresh, `false` on the first try of the page. It answers "which of the two calls is this", not "how did it end": both a refresh that worked and one that did not carry `true` on the second event |
+| `attempt`, `max_attempts` | Retry counters for one page request: `attempt` counts from 1 up to `max_attempts` as 429/5xx responses and retryable error codes inside an HTTP-200 body are retried, both out of the same budget. The request repeated after a refused authorization starts its own count, and a refusal can arrive on any attempt of either call, so `after_token_refresh` — not the counter — is what tells the two apart |
+| `after_token_refresh` | `true` on the request repeated after a refused authorization — HTTP 401, or the codes `1002` / `401` inside an HTTP-200 body — `false` on the first try of the page. It answers "which of the two calls is this", not "how did it end": both a refresh that worked and one that did not carry `true` on the second event |
 | `sent_at` | UTC ISO 8601 timestamp taken just before the request is sent |
 | `request_method`, `request_url` | `"POST"` and the `callsByTime` endpoint |
 | `request_headers` | The headers the provider sets — `Authorization` (masked, see below), `X-Source`, `Content-Type` |
@@ -224,7 +230,7 @@ Outside an operator, the same client can be handed to the hook directly: `AvitoH
 | `calls_count` | Number of entries in the raw page as the API returned it, before the export narrows them to the period, `null` when no `calls` list was recognised |
 | `calls_shape_ok` | Whether the page held a `calls` list of dicts |
 | `payload_kind` | Which shape the body turned out to have: `dict` (`calls` is there, holding the list it promises or an empty value of another type), `calls_absent` (no `calls` key at all), `calls_non_list` (`calls` holds a non-empty value that is not a list), `result_non_dict` (`result` holds something other than a dict), `non_dict` (the body itself is not a dict) |
-| `error_code`, `error_message` | `code` and truncated `message` from the API's `error` object |
+| `error_code`, `error_message` | `code` and truncated `message` of the refusal the answer carried, in whichever of the three shapes it came: `{"result": {"error": {…}}}`, `{"error": {…}}` or `{"result": {"code": …, "message": …}}` — the last one has no `error` object at all. Filled for an HTTP-200 body, an HTTP 401 and any other non-200 status whose body names an error; `error_code` also decides what the provider does next, so it is the field to group a dashboard by |
 | `exception_type`, `exception_message` | Type of the exception that ended the attempt; the message is filled only for a JSON parse error reported by the standard decoder, from a fixed vocabulary |
 | `rate_limit_limit`, `rate_limit_remaining` | `X-RateLimit-*` headers, collected on HTTP 429 |
 | `response_body` | Raw response text, bounded and with the live token cut out — see [Raw response body](#raw-response-body) below |
@@ -260,15 +266,14 @@ The request bounds only the start of the period: the body carries `dateTimeFrom`
 | `http_error` | Any other non-200 status |
 | `network_error` | The request never completed (timeout, DNS, TLS, proxy) |
 | `invalid_json` | HTTP 200 whose body could not be parsed |
-| `unexpected_error` | Safety net: an attempt that ended some other way, e.g. a body that is valid JSON but not an object |
+| `unexpected_error` | A body that is valid JSON but not an object (`["a", "b"]`) — the attempt raises, naming `payload_kind=non_dict` — and, as a safety net, an attempt that ended some other way |
 
 Every `empty_shape` ends the attempt with an `AirflowException`; `payload_kind` says what the body held instead of a page:
 
 - `calls_absent` — no `calls` key at all (`{}`, `{"result": {}}`).
-- `dict` with `calls_count = null` — the key is there, holding an empty value of another type (`calls: null`, `""`, `{}`).
+- `dict` — the key is there, holding either an empty value of another type (`calls: null`, `""`, `{}`), and then `calls_count` is `null`; or a list holding non-dicts (`{"calls": [null]}`), and then `calls_count` counts them. The exception text carries the count for the same reason: it is what separates the two.
 - `calls_non_list` — a non-empty `calls` that is not a list (`{"calls": "abc"}`, `{"calls": {"1": {…}}}`).
 - `result_non_dict` — `result` holds something other than a dict (`{"result": null}`, `{"result": []}`).
-- `calls_shape_ok = false` with a non-`null` `calls_count` — a `calls` list holding non-dicts (`{"calls": [null]}`).
 
 The one body the export goes on reading is a `calls` that is a list of dicts, the empty list of a period without calls included — and that one is `success`, not `empty_shape`.
 
@@ -284,7 +289,7 @@ The one body the export goes on reading is a `calls` that is a list of dicts, th
 
 `level` answers "is the answer intelligible, and is there still hope", not "did the task fail". Hence `empty_shape` is an `error` at **any** `offset`: a body with no `calls` list in it is exactly "something unintelligible arrived". An `api_error` is read the same way, with the code as the second question: a retryable code with an attempt left still has a repeat ahead of it, a fatal one has nothing ahead of it at any attempt.
 
-`offset` splits `info` from `warn` only for a **valid** empty page (`success` with `calls_count = 0`): on the first page that means the period holds no calls at all, further on it is how pagination ends. `after_token_refresh` splits the two 401s: the first is a token expiring, the second means access did not come back.
+`offset` splits `info` from `warn` only for a **valid** empty page (`success` with `calls_count = 0`): on the first page that means the period holds no calls at all, further on it is how pagination ends. `after_token_refresh` splits the two refusals — whether they arrived as a 401 or as a code in a 200 body: the first is a token expiring, the second means access did not come back.
 
 `warn` at `offset = 0` is therefore narrower than "the export came out empty": it fires when the API itself had nothing to give, while an answer holding only records past the end of the period is `info`. An alert on an empty export belongs on the number of records a run collected.
 
@@ -302,7 +307,7 @@ The one body the export goes on reading is a `calls` that is a list of dicts, th
 | A response exists but its bytes could not be read, or spell the token out in an encoding the answer never named | `null` |
 | Diagnostics off (`loki_conn_id` unset) or the task being stopped | `null` — the body is not read and nothing is pushed |
 
-The key is always present; `null` in it is not a promise that the level was `info`. Not reading a body saves the decode and the copy the event would carry, not the transfer: `requests` has the whole answer in memory by the time the attempt is classified, and on a non-200 status the body is parsed for the exception message either way.
+The key is always present; `null` in it is not a promise that the level was `info`. Not reading a body saves the decode and the copy the event would carry, not the transfer: `requests` has the whole answer in memory by the time the attempt is classified, and the branches that tell a refusal in parsed terms — an HTTP 200, an HTTP 401 and any other non-200 outside the retry set — parse it either way. A 429 or a 5xx builds its message from the status alone.
 
 In a healthy run every event is `info`, so no body travels at all. Volume grows on empty and failing runs — and on retries: a `retryable_error` with an attempt left is a `warn`, as is a retryable `api_error` with an attempt left, so **every** unsuccessful try ships its body: four of them when a storm exhausts a page's attempts — the three `warn` tries and the `error` that ends them — and twice that when a token refresh puts a second budget of attempts behind the same page. Retry events for a 429 stand a minute apart from one another, because the pause is derived from the request rate the API declares — the operation's description allows one request a minute — rather than from the answer, for which the specification declares neither a `Retry-After` header nor a reset time.
 

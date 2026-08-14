@@ -24,8 +24,9 @@ Three things it settles that the code depends on:
   describes is `{"error": {"code": 429}}` and nothing else — so a wait after a
   refusal cannot be computed from the answer; the declared rate is the only
   thing to derive it from. `_RATE_LIMIT_DELAY` in `hooks/avito.py` is that
-  derivation: the minute plus two seconds of margin, spent after a 429 and after
-  a full page. The request that follows a short page — the one confirming
+  derivation: the minute plus two seconds of margin, spent after a 429, after a
+  retryable error code inside an HTTP-200 body — a 200 means the request reached
+  the backend and spent the quota — and after a full page. The request that follows a short page — the one confirming
   pagination is over — is issued without it. The `X-RateLimit-*` headers name the
   limit and the remainder, never the reset, so they stay diagnostic fields of the
   event.
@@ -78,10 +79,15 @@ sanitised-to-sanitised.
 ### `_find_error(data: object) -> object | None`
 Module-level function in `hooks/avito.py`. Single point of knowledge about where
 a refusal hides in an answer: the wrapped `{result: {error}}`, the flat `{error}`
-and `OpenApiErrorOld`'s `{result: {code, message}}`, which needs both keys and an
-absent `calls` so that `{"result": {}}` stays a body without a page rather than
-an error without a code. Never raises — a body that refuses to be read carries no
-error anyone can name, and that is `None`.
+and `OpenApiErrorOld`'s `{result: {code, message}}`, which needs both keys, a
+truthy `code` and an absent `calls` so that `{"result": {}}` stays a body without
+a page rather than an error without a code. Never raises — a body that refuses to
+be read carries no error anyone can name, and that is `None`.
+
+The same three shapes are read on a non-200 answer: the 401 branch and the
+`http_error` one stamp `error_code`/`error_message` onto the event and word their
+exception from them, so one refusal reads the same in the event, in the task log
+and in the text that reaches Airflow. A 429 or a 5xx is told by its status alone.
 
 The code that comes with the error decides the fate of the attempt, and three
 sets divide the codes between them. One `code` field carries two vocabularies —
@@ -105,6 +111,30 @@ calls included — is returned to `get_calls`. Every other one ends the attempt
 with an `AirflowException` naming the `payload_kind` that describes it, so a zero
 the provider could not read is never handed on as a zero the API reported.
 
+### `_log_attempt(event: dict, retry_delay: float | None) -> None`
+Module-level function in `hooks/avito.py`. The task log as an output channel, and
+the single place a page's chronicle is worded. The convention it fixes:
+
+- One line per attempt that did not bring a page back, and only for those — the
+  closed list is `retryable_error`, `api_error`, `auth_error`, `http_error`,
+  `empty_shape`, `unexpected_error`, `invalid_json`, `network_error`; `success`
+  is the one outcome with nothing to explain, and `get_calls` counts it at the
+  end.
+- The final attempt is in the log too: the one after which the task fails is the
+  one whose reason is wanted most. It differs by what it lacks — `Retrying in N s`
+  appears only where a pause really follows, so a reader and a test tell an
+  intermediate attempt from a final one by the same word.
+- Parsed fields only, assembled by `_attempt_reason`: the HTTP status, the code
+  with its reading, the server's `message` bounded to `_TEXT_LIMIT`, the label
+  and count naming what the body held instead of a page, the position a JSON
+  document broke at, the type of a network failure. The raw answer belongs to
+  the other channel.
+- Written inside the `finally` guard, so a defect in the wording costs the line
+  and the event, never the exception in flight.
+
+`get_calls` writes the one other line the same reasoning calls for: the pause
+between two full pages, announced before it is spent.
+
 ### `AvitoHook._request_calls_page(offset, datetime_from) -> dict`
 Private method that owns the full **auth-lifecycle** for one callsByTime page:
 - Lazily caches `_credentials` — `_get_credentials` is called at most once per
@@ -122,8 +152,8 @@ have been spent, and the `429` that says so carries a pause of its own — which
 cheaper than holding every refresh for a minute that may buy nothing.
 
 `after_refresh` is the one thing the auth cycle tells the diagnostic event: each
-call keeps its own retry count and a 401 can land on any attempt of either, so
-the flag is what keeps them apart in Loki and what makes the second 401 an
+call keeps its own retry count and a refusal can land on any attempt of either,
+so the flag is what keeps them apart in Loki and what makes the second refusal an
 `error` while the first stays a `warn`. It describes
 which of the two calls this is, not how it ended — a refresh that worked and one
 that did not both carry `true` in the second event.
@@ -165,9 +195,9 @@ to fill — `level` and `response_body` — are filled inside the guard that
 precedes the push, so with `loki=None`, and equally once `enabled` has gone
 false, the raw answer is never decoded for an event that has nowhere to go.
 What that saves is the decode and the bounded copy, not the transfer: `requests`
-holds the whole answer in memory before `_make_request` sees it, and the 4xx
-branch parses the answer through `_find_error` for its exception message either
-way.
+holds the whole answer in memory before `_make_request` sees it, and every branch
+that tells a refusal in parsed terms — the HTTP-200 one, the 401 one and the
+`http_error` one — parses the answer through `_find_error` either way.
 
 Interruptions of the task itself are outside that guard and travel on:
 `KeyboardInterrupt`, `SystemExit`, `AirflowTaskTimeout` and
@@ -245,6 +275,7 @@ them.
 | `_get_credentials` | raise `AirflowException` with a message containing `'client_id'` (missing creds) or the `account_id` value (not found / missing) |
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |
 | `_request_calls_page` | raises `AirflowException` on a second consecutive refused authorization; other HTTP errors propagate from `_make_request`. A 429 and an error in an HTTP-200 body both wait out the declared rate-limit window, so exhausting the attempts sleeps through one window per retry — three of them — and the path through a token refresh doubles that, being two `_make_request` calls each with its own attempt budget: 372 s of sleep for one page at the limit. On top of it lie up to eight requests at `timeout=30`, the token request and the synchronous pushes to Loki, so the extreme case for a single page runs past ten minutes |
+| `_fetch_token` | raises `AirflowException` naming the status alone, and the same for an answer carrying no `access_token`: the token endpoint answers a request the credentials made, and the task log carries parsed fields only |
 | `_resolve_account_id` | a connection-read error propagates and aborts the export (never a silent `None`) |
-| Diagnostics helpers in the `finally` guard | `_emit_event` — `_event_level`, `_bounded_body` and the push itself — runs inside one `try`, so a raise from any of them drops the event with one DEBUG line naming the type — no WARNING, and the circuit breaker stays closed, unlike a push failure. The exception in flight is untouched |
+| Reporting helpers in the `finally` guard | `_log_attempt` and `_emit_event` — `_attempt_reason`, `_event_level`, `_bounded_body` and the push itself — run inside one `try`, so a raise from any of them drops the line and the event with one DEBUG line naming the type — no WARNING, and the circuit breaker stays closed, unlike a push failure. The exception in flight is untouched |
 | `LokiClient.push` | catch-all → one WARNING, then permanently disabled. A diagnostics failure never steers control flow: every exception leaving `_make_request` keeps its type, message and `__cause__`, and a push failure changes neither. What the classification helpers answer does decide whether the export goes on, but the decision is taken on the value a helper returned, never on the event. The one observable cost is wall-clock — the push is synchronous with a 2 s connect and 3 s read timeout, so an unresponsive Loki holds a single attempt for ~5 s before the circuit breaker fires; the read half bounds the quiet between bytes rather than the whole exchange, so a dribbling answer can hold it longer |

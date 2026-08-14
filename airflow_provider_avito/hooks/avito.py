@@ -169,7 +169,11 @@ _SANITIZE_RE = re.compile(r"[^\w-]")
 
 
 class _AvitoAuthError(Exception):
-    """Raised by _make_request on HTTP 401 so the caller can refresh the token and retry."""
+    """Raised by _make_request on a refused authorization, so the caller can refresh and retry.
+
+    Two answers raise it: HTTP 401, and a code from :data:`_AUTH_ERROR_CODES`
+    inside the body of an HTTP-200 answer.
+    """
 
 
 @dataclass
@@ -257,8 +261,8 @@ def _truncate(value: str, limit: int = _TEXT_LIMIT, *, suffix: str = "…") -> s
     return value[: limit - len(suffix)] + suffix
 
 
-def _reads_as_empty_page(calls: object) -> bool:
-    """Whether a falsy ``calls`` value is what stopped the body from matching.
+def _is_falsy_calls(calls: object) -> bool:
+    """Whether a ``calls`` value that is not a list is an empty one.
 
     Separates a present-but-empty ``calls`` from a value that is neither a list
     nor empty, so the label says which of the two the body carried.  A value
@@ -276,7 +280,13 @@ def _summarize_calls(data: object) -> tuple[int | None, bool, str]:
 
     Mirrors the unwrapping ``get_calls`` performs: both the documented
     ``{"calls": [...]}`` shape and the ``{"result": {"calls": [...]}}`` shape
-    Avito returns in practice.  Never raises.
+    Avito returns in practice.
+
+    Never raises, and the guarantee is whole rather than a property of the
+    values a real body holds: the answer decides whether the export goes on, and
+    a body of unknown provenance answers ``dict.get``, the ``in`` test and the
+    truthiness of a value with code of its own.  A body that refuses to be read
+    that way is one nobody can read a page out of — ``"non_dict"``.
 
     ``shape_ok=True`` names the one body an export may go on reading: ``calls``
     is a list and every element of it is a dict.  Anything else — an unwrapped
@@ -300,17 +310,20 @@ def _summarize_calls(data: object) -> tuple[int | None, bool, str]:
     period", is ``"dict"`` with ``shape_ok=True``; it is the only combination
     that leaves the task green.
     """
-    if not isinstance(data, dict):
+    try:
+        if not isinstance(data, dict):
+            return None, False, "non_dict"
+        payload = data.get("result", data)
+        if not isinstance(payload, dict):
+            return None, False, "result_non_dict"
+        if "calls" not in payload:
+            return None, False, "calls_absent"
+        calls = payload.get("calls")
+        if not isinstance(calls, list):
+            return None, False, "dict" if _is_falsy_calls(calls) else "calls_non_list"
+        return len(calls), all(isinstance(c, dict) for c in calls), "dict"
+    except Exception:
         return None, False, "non_dict"
-    payload = data.get("result", data)
-    if not isinstance(payload, dict):
-        return None, False, "result_non_dict"
-    if "calls" not in payload:
-        return None, False, "calls_absent"
-    calls = payload.get("calls")
-    if not isinstance(calls, list):
-        return None, False, "dict" if _reads_as_empty_page(calls) else "calls_non_list"
-    return len(calls), all(isinstance(c, dict) for c in calls), "dict"
 
 
 def _summarize_error(error: object) -> tuple[int | None, str | None]:
@@ -347,17 +360,18 @@ def _find_error(data: object) -> object | None:
     * ``{"error": {…}}`` — ``CpaError``, the shape ``swagger.json`` documents
       for ``callsByTime``.
     * ``{"result": {"code": …, "message": …}}`` — ``OpenApiErrorOld``.  Both
-      keys are required and ``calls`` must be absent, so that ``{"result": {}}``
-      stays a body without ``calls`` rather than an error without a code.  No
-      response of this shape has arrived from this endpoint yet; it is here
-      because the specification describes it.
+      keys are required, ``code`` has to say something and ``calls`` must be
+      absent, so that ``{"result": {}}`` stays a body without ``calls`` rather
+      than an error without a code.  No response of this shape has arrived from
+      this endpoint yet; it is here because the specification describes it.
 
     Only the ``result`` key is unwrapped for the third shape: ``code`` and
     ``message`` at the top level belong to no described shape.
 
-    The first two shapes are taken on truthiness rather than on
-    ``isinstance(dict)``, so a non-dict ``error`` is still an error and
-    :func:`_summarize_error` describes it by its type.
+    Every shape is taken on truthiness rather than on ``isinstance(dict)``: a
+    non-dict ``error`` is still an error, which :func:`_summarize_error`
+    describes by its type, and a ``code`` of ``0`` names no refusal anyone can
+    act on.
 
     Never raises.  The body normally comes from ``resp.json()`` and holds
     standard types, but the same path runs against a substituted response, so
@@ -378,7 +392,7 @@ def _find_error(data: object) -> object | None:
         if error:
             return error
         if isinstance(result, dict) and "calls" not in result:
-            if "code" in result and "message" in result:
+            if result.get("code") and "message" in result:
                 return result
         return None
     except Exception:
@@ -412,15 +426,21 @@ def _describe_error(code: int | None, message: str | None) -> str:
     return head or message or "no code and no message"
 
 
-def _describe_response_error(resp: object) -> str | None:
-    """Read the refusal a non-200 answer carries, or ``None`` when there is none.
+def _stamp_response_error(event: dict, resp: object) -> str | None:
+    """Copy the refusal a non-200 answer carries onto *event* and read it back.
 
-    The body goes through the same :func:`_find_error` as an HTTP-200 one, so an
-    exception raised for a 4xx tells the failure in the same parsed terms as the
-    line an attempt logs: the code with its reading and the server's message.
-    An answer that names no error this way — HTML from a proxy, an empty answer,
-    a ``json()`` that raises — is described by its status alone, which is what
-    ``None`` stands for here.
+    The body goes through the same :func:`_find_error` and :func:`_summarize_error`
+    as an HTTP-200 one, so the exception, the line the attempt logs and the
+    event's ``error_code``/``error_message`` tell one failure in one set of
+    terms: a dashboard grouping by ``error_code`` sees the refusals that came
+    with a status as well as the ones that came inside a 200.  An answer that
+    names no error this way — HTML from a proxy, an empty answer, a ``json()``
+    that raises — is described by its status alone, which is what ``None``
+    stands for here.
+
+    Parsing the whole document is what ``resp.json()`` costs, and it is the same
+    cost the HTTP-200 branch pays: what :func:`_bounded_body` bounds is the copy
+    the event carries away, not the parse every branch needs.
 
     Never raises.  It runs with the branch's own exception about to be built, so
     a body that refuses to be read must leave both the type of that exception
@@ -430,9 +450,27 @@ def _describe_response_error(resp: object) -> str | None:
         error = _find_error(resp.json())
         if error is None:
             return None
-        return _describe_error(*_summarize_error(error))
+        code, message = _summarize_error(error)
+        event["error_code"], event["error_message"] = code, message
+        return _describe_error(code, message)
     except Exception:
         return None
+
+
+def _describe_unreadable_body(event: dict) -> str:
+    """Say what a body held instead of a page, in the terms the event describes it in.
+
+    ``payload_kind`` names the level at which the body stopped matching, and
+    ``calls_count`` separates the two defects that share the ``"dict"`` label: a
+    ``calls`` that is present but empty of another type counts nothing, while a
+    list holding non-dict elements counts them.  The exception that ends the
+    attempt and the line it logs are built from this one phrase, so a reader
+    comparing the two never has to reconcile them.
+    """
+    detail = f"payload_kind={event['payload_kind']}"
+    if event["calls_count"] is not None:
+        detail = f"{detail}, calls_count={event['calls_count']}"
+    return f"no readable calls ({detail})"
 
 
 def _attempt_reason(event: dict) -> str:
@@ -445,16 +483,26 @@ def _attempt_reason(event: dict) -> str:
     event's ``response_body``, bounded and with the token cut out, and never
     reaches the task log (see CONTEXT.md).
 
+    An error found in an HTTP-200 body is named even when it carries neither a
+    code nor a message, since a bare ``HTTP 200`` would otherwise read as an
+    attempt that went well.
+
     Reads the event's own keys, so it runs on an event this module assembled.
     """
     status = event["http_status"]
     parts = [f"HTTP {status}" if status is not None else "no response"]
+    outcome = event["outcome"]
     code, message = event["error_code"], event["error_message"]
     if code is not None or message:
         parts.append(_describe_error(code, message))
-    outcome = event["outcome"]
+    elif outcome in ("api_error", "auth_error") and status == 200:
+        # A 200 reaches these outcomes only through an error found in its body,
+        # so an error that named neither part of itself is the whole reason the
+        # attempt ended — and the line would otherwise carry a status that says
+        # the request went well.
+        parts.append(f"error with {_describe_error(code, message)}")
     if outcome in ("empty_shape", "unexpected_error") and event["payload_kind"] is not None:
-        parts.append(f"no readable calls (payload_kind={event['payload_kind']})")
+        parts.append(_describe_unreadable_body(event))
     elif outcome == "invalid_json":
         position = event["exception_message"]
         parts.append(f"invalid JSON ({position})" if position else "invalid JSON")
@@ -956,7 +1004,13 @@ class AvitoHook(BaseHook):
         return config.single.client_id, config.single.client_secret
 
     def _fetch_token(self, client_id: str, client_secret: str) -> str:
-        """Fetch a new OAuth2 access token using client_credentials grant."""
+        """Fetch a new OAuth2 access token using client_credentials grant.
+
+        A refusal is told by its status alone.  The token endpoint answers a
+        request the credentials made, and its body is as free to quote them back
+        as any other answer is; the task log is the channel that carries parsed
+        fields only, and this request writes into the same one.
+        """
         url = "https://api.avito.ru/token/"
         try:
             resp = requests.post(
@@ -972,16 +1026,12 @@ class AvitoHook(BaseHook):
             raise AirflowException(f"Token request to {url} failed: {e}") from e
 
         if resp.status_code != 200:
-            raise AirflowException(
-                f"Avito token endpoint returned {resp.status_code}: {resp.text[:200]}"
-            )
+            raise AirflowException(f"Avito token endpoint returned {resp.status_code}")
 
         data = resp.json()
         token = data.get("access_token")
         if not token:
-            raise AirflowException(
-                f"Avito token response missing 'access_token': {resp.text[:200]}"
-            )
+            raise AirflowException("Avito token response carries no 'access_token'")
         return token
 
     def _get_token(self, client_id: str, client_secret: str) -> str:
@@ -993,7 +1043,12 @@ class AvitoHook(BaseHook):
     def _make_request(
         self, token: str, offset: int, datetime_from: str, *, after_refresh: bool = False
     ) -> dict:
-        """POST to callsByTime with retry on 429/5xx and _AvitoAuthError on 401.
+        """POST to callsByTime, retrying what a repeat can fix and refusing what it cannot.
+
+        A 429 or a 5xx is retried, and so is a retryable error code inside an
+        HTTP-200 body; ``_AvitoAuthError`` is raised for HTTP 401 and for an
+        authorization code in that same body, so the caller runs one token
+        refresh for either.
 
         An HTTP-200 body is asked two questions in order: does it carry an
         error, and is its ``calls`` the list it promises.  :func:`_find_error`
@@ -1029,8 +1084,8 @@ class AvitoHook(BaseHook):
 
         ``after_refresh`` tells the event which call of the auth cycle this is:
         the caller sets it on the retry that follows a token refresh.  Each call
-        keeps its own retry count and a 401 can land on any attempt of either,
-        so this flag is what keeps the two apart in Loki.  It describes the
+        keeps its own retry count and a refusal can land on any attempt of
+        either, so this flag is what keeps the two apart in Loki.  It describes the
         call, not its result, and never touches control flow.
 
         Every attempt that did not bring a page back leaves one line in the task
@@ -1086,7 +1141,9 @@ class AvitoHook(BaseHook):
             }
             event["request_body"] = dict(body)
             started = time.monotonic()
-            retry_delay: float | None = None  # set only for a non-final retryable response
+            # Set where a pause follows: a non-final retryable status, and a
+            # non-final retryable error code inside an HTTP-200 body.
+            retry_delay: float | None = None
             # Per attempt, so that a network failure reports the absence of a
             # response instead of the body the previous attempt received.
             resp: requests.Response | None = None
@@ -1143,20 +1200,21 @@ class AvitoHook(BaseHook):
                         # backend and spent the quota, so the wait is the
                         # rate-limit window rather than a rung of the ladder.
                         retry_delay = _RATE_LIMIT_DELAY
-                    elif calls_shape_ok is not True:
+                    elif not calls_shape_ok:
                         # No `calls` list of dicts was recognised, so there is
                         # no page to hand on. Ending the attempt here is what
                         # keeps a zero from an unreadable answer apart from the
                         # zero of a period without calls.
                         raise AirflowException(
-                            f"Avito API returned HTTP-200 with no readable calls "
-                            f"(payload_kind={event['payload_kind']})"
+                            "Avito API returned HTTP-200 with "
+                            f"{_describe_unreadable_body(event)}"
                         )
                     else:
                         return data
 
                 elif resp.status_code == 401:
                     event["outcome"] = "auth_error"
+                    _stamp_response_error(event, resp)
                     raise _AvitoAuthError("Avito API returned 401 Unauthorized")
 
                 elif resp.status_code in _RETRY_STATUSES:
@@ -1175,7 +1233,7 @@ class AvitoHook(BaseHook):
                         )
                 else:
                     event["outcome"] = "http_error"
-                    refusal = _describe_response_error(resp)
+                    refusal = _stamp_response_error(event, resp)
                     raise AirflowException(
                         f"Avito API error {resp.status_code} for {_CALLS_URL}"
                         + (f": {refusal}" if refusal else "")
@@ -1198,18 +1256,21 @@ class AvitoHook(BaseHook):
                 # the reason for it is in the Airflow task log.
                 in_flight = sys.exc_info()[1]
                 reportable = in_flight is None or isinstance(in_flight, Exception)
-                if reportable and event["outcome"] != "success":
-                    # The task log gets the chronicle of the page: one line per
-                    # attempt that did not bring a page back, whether a pause
-                    # follows it or the exception in flight ends the export.
-                    _log_attempt(event, retry_delay)
-                if self._loki is not None and reportable:
+                if reportable:
                     try:
-                        _emit_event(self._loki, event, resp, token)
+                        if event["outcome"] != "success":
+                            # The task log gets the chronicle of the page: one
+                            # line per attempt that did not bring a page back,
+                            # whether a pause follows it or the exception in
+                            # flight ends the export.
+                            _log_attempt(event, retry_delay)
+                        if self._loki is not None:
+                            _emit_event(self._loki, event, resp, token)
                     except Exception as diag_error:
                         # Defense in depth: a raise here would replace the exception
-                        # in flight, so everything diagnostics does — reading the
-                        # body included — is covered. The type, not the text or a
+                        # in flight, so everything reporting does — reading the
+                        # body and wording the line included — is covered. The
+                        # type, not the text or a
                         # traceback: an unexpected failure can carry the
                         # environment's proxy URL, credentials included.
                         # Task-control interruptions derive from BaseException and
@@ -1364,8 +1425,9 @@ class AvitoHook(BaseHook):
         short page is followed by one more request, the one confirming
         pagination is over, and that one is issued without a pause.
 
-        Auth-lifecycle (credential caching, token refresh on 401) is fully
-        delegated to :meth:`_request_calls_page`.
+        Auth-lifecycle (credential caching, the token refresh a refused
+        authorization starts) is fully delegated to
+        :meth:`_request_calls_page`.
 
         The account_id (the cabinet's business id) is resolved once via
         :meth:`_resolve_account_id` before the loop and stamped onto every
@@ -1381,8 +1443,11 @@ class AvitoHook(BaseHook):
         while True:
             data = self._request_calls_page(offset, datetime_from)
 
+            # `_make_request` returns a body only once `_summarize_calls` has
+            # read a `calls` list of dicts out of it, so the unwrapping here
+            # repeats a step that has already succeeded.
             payload = data.get("result", data)
-            calls = payload.get("calls") or []
+            calls = payload["calls"]
 
             if not calls:
                 break
