@@ -71,6 +71,13 @@ _CALLS_URL = "https://api.avito.ru/cpa/v2/callsByTime"
 #: Character budget for a free-text diagnostic string (error messages).
 _TEXT_LIMIT = 300
 
+#: A run of whitespace or control characters in text the server wrote, replaced
+#: by a single space before that text travels.  The task log gives one
+#: unsuccessful attempt exactly one line, and a ``message`` holding a line break
+#: would write several — a reader, or an alert counting lines, would see
+#: attempts that never happened.
+_WHITESPACE_RUN_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]+")
+
 #: Character budget for a response header value copied into an event.
 _HEADER_LIMIT = 32
 
@@ -261,6 +268,20 @@ def _truncate(value: str, limit: int = _TEXT_LIMIT, *, suffix: str = "…") -> s
     return value[: limit - len(suffix)] + suffix
 
 
+def _one_line(value: str) -> str:
+    """Flatten text the server wrote onto a single line of single spaces.
+
+    Every run of whitespace or control characters becomes one space and the ends
+    are trimmed, so the result holds no line break, no carriage return and no
+    escape sequence a terminal would act on.  Text that says nothing else comes
+    back empty, and the caller reads that as no text at all.
+
+    Applied before the budget in :func:`_truncate`, so what the limit counts is
+    the flattened form.
+    """
+    return _WHITESPACE_RUN_RE.sub(" ", value).strip()
+
+
 def _is_falsy_calls(calls: object) -> bool:
     """Whether a ``calls`` value that is not a list is an empty one.
 
@@ -352,6 +373,12 @@ def _summarize_error(error: object) -> tuple[int | None, str | None]:
     only at exactly ``str``: a subclass could redefine the length and slicing
     :func:`_truncate` relies on.  Defensive against odd values: must not itself
     raise and mask the real ``AirflowException``.
+
+    The message is flattened onto one line by :func:`_one_line` before it is
+    bounded.  The same pair words the line an unsuccessful attempt logs, and the
+    task log gives that attempt exactly one line; the server writes the message,
+    so the line break that would split it into several is not the server's to
+    place.  A message that flattens to nothing is reported as no message.
     """
     if not isinstance(error, dict):
         return None, f"<non-dict error: {type(error).__name__}>"
@@ -362,7 +389,8 @@ def _summarize_error(error: object) -> tuple[int | None, str | None]:
         return code, None
     if type(message) is not str:
         return code, f"<non-str message: {type(message).__name__}>"
-    return code, _truncate(message)
+    message = _one_line(message)
+    return code, _truncate(message) if message else None
 
 
 def _find_error(data: object) -> object | None:
@@ -732,8 +760,8 @@ def _event_level(event: dict) -> str:
     """Return the severity of a finished attempt: ``info``, ``warn`` or ``error``.
 
     Answers "is the answer intelligible, and is there still hope", not "did the
-    task fail": a body in which no ``calls`` list was recognised is an error even
-    when the export reads it as an empty page.
+    task fail": an answer nobody can read a page out of is an error at once,
+    while an answer the next attempt may still fix is a warning.
 
     An empty page past the first one is how pagination ends, so it is routine;
     an empty first page means the period holds no calls at all.  A 401 before the

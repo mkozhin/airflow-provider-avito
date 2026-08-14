@@ -85,9 +85,14 @@ a page rather than an error without a code. Never raises — a body that refuses
 be read carries no error anyone can name, and that is `None`.
 
 The same three shapes are read on a non-200 answer: the 401 branch and the
-`http_error` one stamp `error_code`/`error_message` onto the event and word their
-exception from them, so one refusal reads the same in the event, in the task log
-and in the text that reaches Airflow. A 429 or a 5xx is told by its status alone.
+`http_error` one stamp `error_code`/`error_message` onto the event, so one
+refusal reads the same in the event and in the line the attempt logs, which is
+worded from those two keys. The `http_error` branch words its exception from
+them as well. The 401 one raises `_AvitoAuthError` with the fixed text `Avito API
+returned 401 Unauthorized`: that exception is caught one frame up and answered
+with a token refresh, so its text is a marker for `_request_calls_page`, not a
+report for a human. A 429 or a 5xx is told by its status alone — its body is
+never parsed, and the pair stays `null`.
 
 The code that comes with the error decides the fate of the attempt, and three
 sets divide the codes between them. One `code` field carries two vocabularies —
@@ -253,7 +258,11 @@ and `rate_limit_*` — are bounded but not redacted: a token the API writes into
 answers a request made with that same token, which by then has usually been
 rejected. The boundary covers the task log by the same reasoning: the line an
 unsuccessful attempt logs and the text of the exception that ends the page both
-carry that same `message`, bounded and word for word.
+carry that same `message`, bounded and word for word. Its whitespace is the one
+thing not carried over: `_one_line` turns every run of whitespace or control
+characters into a single space before `_truncate` bounds it, so the words are
+the server's while the shape of the line is the provider's — one unsuccessful
+attempt, one line, whatever the answer wrote into `message`.
 
 Exception texts stay inside the hook, and `_record_exception` records only the
 exception's type. The texts an answer produces — the 200 branch and the 4xx one —

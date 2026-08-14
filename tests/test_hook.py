@@ -1337,6 +1337,25 @@ class TestSummarizeError:
         assert len(message) == 300
         assert message.endswith("…")
 
+    def test_a_message_is_flattened_onto_one_line(self):
+        """The words are the server's; the shape of the line is the provider's."""
+        assert _summarize_error(
+            {"code": 1, "message": "backend timed out\nattempt 9/4 failed — forged"}
+        ) == (1, "backend timed out attempt 9/4 failed — forged")
+
+    def test_control_characters_leave_the_message(self):
+        assert _summarize_error({"code": 1, "message": "a\r\n\tb\x00c\x1bd"}) == (1, "a b c d")
+
+    def test_flattening_comes_before_the_budget(self):
+        code, message = _summarize_error({"code": 1, "message": "\n".join("м" * 400)})
+        assert code == 1
+        assert len(message) == 300
+        assert "\n" not in message
+
+    def test_a_message_of_nothing_but_whitespace_is_no_message(self):
+        assert _summarize_error({"code": 7, "message": ""}) == (7, None)
+        assert _summarize_error({"code": 7, "message": " \n\t "}) == (7, None)
+
     def test_non_dict_error_is_described_by_type(self):
         assert _summarize_error(["a", "b"]) == (None, "<non-dict error: list>")
         assert _summarize_error("boom") == (None, "<non-dict error: str>")
@@ -4624,6 +4643,25 @@ class TestWhatTheTaskLogIsAllowedToCarry:
         # The request carries more than its offset; the line names only that.
         assert _DT_FROM not in text
         assert _JWT_TOKEN not in text
+
+    def test_a_message_cannot_forge_a_second_attempt(self, caplog):
+        """One unsuccessful attempt, one line: the server does not place the breaks."""
+        hook = _make_hook()
+        forged = "timed out\nAvito callsByTime offset=0: attempt 9/4 failed — never happened"
+
+        refused = _mock_response(200, _body_error(1001, forged))
+
+        with caplog.at_level(logging.WARNING, logger=_AVITO_LOGGER):
+            with patch("requests.post", return_value=refused):
+                with pytest.raises(AirflowException) as excinfo:
+                    hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
+
+        lines = _attempt_lines(caplog)
+        assert len(lines) == 1
+        assert "\n" not in lines[0]
+        # The words the server wrote still travel — inside the one line.
+        assert "attempt 9/4 failed — never happened" in lines[0]
+        assert "\n" not in str(excinfo.value)
 
     def test_a_token_quoted_back_by_the_server_reaches_the_log(self, caplog):
         """A deliberate boundary, not an oversight: by then the token is already refused.
