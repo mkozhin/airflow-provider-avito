@@ -540,45 +540,53 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] заменить `error = data.get("error")` (`avito.py:887`) на вызов
+- [x] заменить `error = data.get("error")` (`avito.py:887`) на вызов
       `_find_error`; код из `_AUTH_ERROR_CODES` → `outcome="auth_error"` и
       `_AvitoAuthError`; остальные → `outcome="api_error"` и `AirflowException`
-- [ ] решать по локальному значению: `code, message = _summarize_error(error)`,
+- [x] решать по локальному значению: `code, message = _summarize_error(error)`,
       событие получает копию — поток управления не читает `event[...]`
-- [ ] заменить текст исключения второго подряд отказа (`avito.py:1066-1068`) на
+- [x] заменить текст исключения второго подряд отказа (`avito.py:1066-1068`) на
       формулировку, не называющую транспортный статус, сохранив подстроку
       `after token refresh`
-- [ ] обновить докстроку `_request_calls_page` (`avito.py:1044-1055`): auth-цикл
+- [x] обновить докстроку `_request_calls_page` (`avito.py:1044-1055`): auth-цикл
       запускает не только `HTTP 401`, но и код авторизации в теле
-- [ ] переписать `TestMakeRequestRetry.test_embedded_error_raises` (`:227`):
+- [x] переписать `TestMakeRequestRetry.test_embedded_error_raises` (`:227`):
       `1001` — падение сразу
-- [ ] обновить `test_api_error` (`:2148`) — взять фатальный код вместо `1002`
-- [ ] обновить `TestMakeRequestEventPrivacy.test_the_body_travels_while_the_summary_stays_a_summary`
+- [x] обновить `test_api_error` (`:2148`) — взять фатальный код вместо `1002`
+- [x] обновить `TestMakeRequestEventPrivacy.test_the_body_travels_while_the_summary_stays_a_summary`
       (`:2458`) — код `1002` уходит в auth-ветку
-- [ ] обновить `TestFailingPushIsInert.test_api_error_keeps_its_type_and_message`
+- [x] обновить `TestFailingPushIsInert.test_api_error_keeps_its_type_and_message`
       (`:2738`): взять фатальный код, чтобы исключение осталось
       `AirflowException`, и назвать ожидаемый текст — тест существует ради
       утверждения «api_error сохраняет тип и текст при сбое push»
-- [ ] обновить `TestResponseBodyContract.test_a_token_quoted_back_in_the_api_error_reaches_error_message`
+- [x] обновить `TestResponseBodyContract.test_a_token_quoted_back_in_the_api_error_reaches_error_message`
       (`:2993`) — код `401` уходит в auth-ветку, тип исключения меняется, а
       проверяемая граница (`error_message` несёт токен, `response_body` — нет)
       сохраняется
-- [ ] обновить `TestBehaviourInvariant.test_a_second_401_reaches_the_caller_with_its_cause`
+- [x] обновить `TestBehaviourInvariant.test_a_second_401_reaches_the_caller_with_its_cause`
       (`:3478`) — сравнение текста целиком
-- [ ] обновить строку `("api_error", {"error": {"code": 1002, …}})` в
+- [x] обновить строку `("api_error", {"error": {"code": 1002, …}})` в
       `_BASELINE_BODIES` (`:3419`): auth-цикл делает второй запрос, поэтому нужен
       либо фатальный код с одним ответом, либо два ответа и `attempts=2`
-- [ ] написать тесты обёрнутой ошибки: `{"result":{"error":{"code":1001,…}}}` и
+- [x] написать тесты обёрнутой ошибки: `{"result":{"error":{"code":1001,…}}}` и
       форма `OpenApiErrorOld` заполняют `error_code`/`error_message` в событии
-- [ ] написать тесты auth-пути на уровне `_request_calls_page`: `1002` в теле
+- [x] написать тесты auth-пути на уровне `_request_calls_page`: `1002` в теле
       обновляет токен и повторяет запрос; второй `1002` даёт `AirflowException`
       с текстом, не утверждающим `HTTP 401`; парный сценарий `HTTP 401 → HTTP
       401` тоже не противоречит фактическому статусу
-- [ ] написать тест политики повтора: после обновления токена запрос уходит без
+- [x] написать тест политики повтора: после обновления токена запрос уходит без
       вызова `time.sleep` — ни при `HTTP 401`, ни при коде `1002` в теле
-- [ ] написать тест, что `1002` в теле даёт событие с `http_status=200` и
+- [x] написать тест, что `1002` в теле даёт событие с `http_status=200` и
       `error_code=1002`, а `HTTP 401` — с `http_status=401` и `error_code=None`
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 4
+- [x] ⚠️ **не-словарное тело перестало ронять попытку раньше срока.**
+      `data.get("error")` бросал на нём `AttributeError`, а `_find_error` не
+      бросает по контракту, поэтому до задачи 5 `_make_request` отдаёт такое тело
+      вызывающему, а падает на нём `get_calls` — сквозное поведение прогона то
+      же, красным он остаётся. Приведены к этому положению
+      `test_non_dict_body_is_unexpected_error` и строка `unexpected_error` в
+      `_LEVEL_AND_BODY` (`raises`); задача 5 переносит падение обратно в
+      `_make_request`, уже как `AirflowException`
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 4
 
 ### Task 4: Транзиентные ретраи по коду ошибки
 
@@ -652,9 +660,10 @@ CHANGELOG нужно назвать именно эту величину, а н�
       (`:2114`), `test_non_dict_result_is_reported_but_body_is_returned`
       (`:2127`), `test_null_element_in_calls_is_reported_but_body_is_returned`
       (`:2137`) — теперь `AirflowException`, `payload_kind` прежний
-- [ ] обновить `test_non_dict_body_is_unexpected_error` (`:2227`): вместо
-      `AttributeError` теперь `AirflowException` — меняется и ожидание
-      `event["exception_type"]` (`:2236`); `outcome` остаётся `"unexpected_error"`
+- [ ] обновить `test_non_dict_body_is_unexpected_error` (`:2227`): тело больше не
+      возвращается вызывающему, попытка падает с `AirflowException` — вернуть в
+      тест ожидание исключения и `event["exception_type"]`; `outcome` остаётся
+      `"unexpected_error"`
 - [ ] обновить строки `empty_shape_on_the_first_page` (`:3131`),
       `empty_shape_past_the_first_page` (`:3142`) и `unexpected_error` (`:3213`)
       в таблице `_LEVEL_AND_BODY`: поле `raises` перестаёт быть `None` /

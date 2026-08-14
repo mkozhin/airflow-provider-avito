@@ -230,11 +230,13 @@ class TestMakeRequestRetry:
         assert result == {"calls": [], "error": None}
 
     def test_embedded_error_raises(self):
+        """A code no retry can change fails the attempt where it is read."""
         hook = _make_hook()
-        resp = _mock_response(200, {"calls": [], "error": {"code": 1002, "message": "bad"}})
-        with patch("requests.post", return_value=resp):
+        resp = _mock_response(200, {"calls": [], "error": {"code": 1001, "message": "bad"}})
+        with patch("requests.post", return_value=resp) as post:
             with pytest.raises(AirflowException, match="error"):
                 hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert post.call_count == 1
 
     def test_nonretryable_4xx_raises(self):
         hook = _make_hook()
@@ -2295,17 +2297,41 @@ class TestMakeRequestEventOutcomes:
 
     def test_api_error(self):
         hook = _make_hook_with_loki()
-        error = {"code": 1002, "message": "m" * 400}
+        error = {"code": 1001, "message": "m" * 400}
         resp = _mock_response(200, {"calls": [], "error": error})
         with patch("requests.post", return_value=resp):
             with pytest.raises(AirflowException, match="error"):
                 hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "api_error"
-        assert event["error_code"] == 1002
+        assert event["error_code"] == 1001
         assert len(event["error_message"]) == 300
         assert event["exception_message"] is None
         assert event["exception_type"] == "AirflowException"
+
+    def test_a_wrapped_error_fills_the_same_fields_as_a_flat_one(self):
+        """The shape the endpoint sends in practice: the refusal sits under `result`."""
+        hook = _make_hook_with_loki()
+        body = {"result": {"error": {"code": 1001, "message": "bad request"}}}
+        with patch("requests.post", return_value=_mock_response(200, body)):
+            with pytest.raises(AirflowException, match="error"):
+                hook._make_request("tok", 0, _DT_FROM)
+        event = _only_event(hook)
+        assert event["outcome"] == "api_error"
+        assert event["error_code"] == 1001
+        assert event["error_message"] == "bad request"
+
+    def test_the_old_open_api_shape_fills_the_same_fields(self):
+        """`{"result": {"code": …, "message": …}}` — the code and message are the error."""
+        hook = _make_hook_with_loki()
+        body = {"result": {"code": 1004, "message": "not found"}}
+        with patch("requests.post", return_value=_mock_response(200, body)):
+            with pytest.raises(AirflowException, match="error"):
+                hook._make_request("tok", 0, _DT_FROM)
+        event = _only_event(hook)
+        assert event["outcome"] == "api_error"
+        assert event["error_code"] == 1004
+        assert event["error_message"] == "not found"
 
     def test_non_dict_api_error_is_described_by_type(self):
         hook = _make_hook_with_loki()
@@ -2373,15 +2399,18 @@ class TestMakeRequestEventOutcomes:
         assert "SEKRET" not in event["exception_message"]
 
     def test_non_dict_body_is_unexpected_error(self):
+        """A body that is not a dict is classified before anyone reads it.
+
+        The label names the level at which it stopped matching, and the run ends
+        red on it: ``get_calls`` unwraps such a body with ``AttributeError``.
+        """
         hook = _make_hook_with_loki()
         with patch("requests.post", return_value=_mock_response(200, ["a", "b"])):
-            with pytest.raises(AttributeError):
-                hook._make_request("tok", 0, _DT_FROM)
+            hook._make_request("tok", 0, _DT_FROM)
         event = _only_event(hook)
         assert event["outcome"] == "unexpected_error"
         assert event["calls_shape_ok"] is False
         assert event["payload_kind"] == "non_dict"
-        assert event["exception_type"] == "AttributeError"
 
     def test_auth_error(self):
         hook = _make_hook_with_loki()
@@ -2607,7 +2636,7 @@ class TestMakeRequestEventPrivacy:
         """An api_error carries its body; `error_message` is still built from a vocabulary."""
         hook = _make_hook_with_loki()
         error = {
-            "code": 1002,
+            "code": 1001,
             "message": "request failed",
             "details": {
                 "phone": "+79001234567",
@@ -2866,6 +2895,99 @@ class TestRequestCallsPageEvents:
         assert _only_event(hook)["after_token_refresh"] is False
 
 
+class TestAuthorizationRefusedInTheBody:
+    """An authorization code in an HTTP-200 body runs the same cycle as HTTP 401.
+
+    A refusal is a refusal whichever set of codes it is written in, so the
+    answer to it is the same: fetch a fresh token and try the page once more.
+    """
+
+    #: The refusal as the endpoint sends it — wrapped, with a business code.
+    _REFUSED = {"result": {"error": {"code": 1002, "message": "unauthorized"}}}
+
+    def test_the_code_in_the_body_refreshes_the_token_and_retries(self):
+        hook = _make_hook_with_loki_and_token()
+        ok_body = {"calls": [_sample_call()]}
+        responses = [_mock_response(200, self._REFUSED), _mock_response(200, ok_body)]
+
+        with patch("requests.post", side_effect=responses):
+            result = hook._request_calls_page(0, _DT_FROM)
+
+        assert result == ok_body
+        assert hook._token == _JWT_TOKEN_2
+        hook._fetch_token.assert_called_once_with("cid", "csec")
+        events = _events(hook)
+        assert [e["outcome"] for e in events] == ["auth_error", "success"]
+        assert [e["after_token_refresh"] for e in events] == [False, True]
+
+    def test_a_second_refusal_in_the_body_claims_no_transport_status(self):
+        """The pair of answers whose status is 200: the text may not call it a 401."""
+        hook = _make_hook_with_loki_and_token()
+        refused = _mock_response(200, self._REFUSED)
+
+        with patch("requests.post", side_effect=[refused, refused]):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._request_calls_page(0, _DT_FROM)
+
+        assert str(excinfo.value) == "Avito API refused authorization after token refresh"
+        assert "401" not in str(excinfo.value)
+        assert isinstance(excinfo.value.__cause__, _AvitoAuthError)
+        assert [e["http_status"] for e in _events(hook)] == [200, 200]
+
+    def test_two_http_401s_end_with_the_same_text(self):
+        """The other pair the text has to fit: there the status really is 401."""
+        hook = _make_hook_with_loki_and_token()
+
+        with patch("requests.post", side_effect=[_mock_response(401)] * 2):
+            with pytest.raises(AirflowException) as excinfo:
+                hook._request_calls_page(0, _DT_FROM)
+
+        assert str(excinfo.value) == "Avito API refused authorization after token refresh"
+        assert [e["http_status"] for e in _events(hook)] == [401, 401]
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            lambda: _mock_response(401),
+            lambda: _mock_response(
+                200, {"result": {"error": {"code": 1002, "message": "unauthorized"}}}
+            ),
+        ],
+        ids=["http_401", "code_in_the_body"],
+    )
+    def test_the_retry_after_a_refresh_holds_no_pause(self, refusal):
+        """A minute paid on every refresh would buy a 429 that may not come.
+
+        The quota may well have been spent, and the 429 that says so has a pause
+        of its own; waiting before the retry pays for it in advance, every time.
+        """
+        hook = _make_hook_with_loki_and_token()
+
+        answers = [refusal(), _mock_response(200, {"calls": []})]
+
+        with patch("requests.post", side_effect=answers):
+            with patch("time.sleep") as mock_sleep:
+                hook._request_calls_page(0, _DT_FROM)
+
+        mock_sleep.assert_not_called()
+
+    def test_the_event_says_which_of_the_two_refusals_it_was(self):
+        """Same outcome, different evidence: a status names one, a code the other."""
+        hook = _make_hook_with_loki()
+
+        with patch("requests.post", return_value=_mock_response(200, self._REFUSED)):
+            with pytest.raises(_AvitoAuthError):
+                hook._make_request("tok", 0, _DT_FROM)
+        with patch("requests.post", return_value=_mock_response(401)):
+            with pytest.raises(_AvitoAuthError):
+                hook._make_request("tok", 0, _DT_FROM)
+
+        in_body, over_http = _events(hook)
+        assert in_body["outcome"] == over_http["outcome"] == "auth_error"
+        assert (in_body["http_status"], in_body["error_code"]) == (200, 1002)
+        assert (over_http["http_status"], over_http["error_code"]) == (401, None)
+
+
 class TestFailingPushIsInert:
     def test_success_path_still_returns_the_body(self):
         hook = _make_hook_with_loki()
@@ -2886,11 +3008,14 @@ class TestFailingPushIsInert:
     def test_api_error_keeps_its_type_and_message(self):
         hook = _make_hook_with_loki()
         hook._loki.push.side_effect = Exception("loki down")
-        resp = _mock_response(200, {"error": {"code": 1002, "message": "bad"}})
+        error = {"code": 1001, "message": "bad"}
+        resp = _mock_response(200, {"error": error})
 
         with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException, match="HTTP-200 with error"):
+            with pytest.raises(AirflowException) as excinfo:
                 hook._make_request("tok", 0, _DT_FROM)
+
+        assert str(excinfo.value) == f"Avito API returned HTTP-200 with error: {error}"
 
     def test_the_push_failure_is_logged_as_a_type_without_a_traceback(self, caplog):
         """The Airflow log gets the kind of failure; a proxy URL in its text does not."""
@@ -3145,16 +3270,21 @@ class TestResponseBodyContract:
         rate-limit pair — are recorded as they arrive.  Such a message answers
         the very request that carried the token, so by the time it exists the
         token has as a rule already been rejected.
+
+        Code ``401`` in the body is an authorization code, so the attempt leaves
+        through ``_AvitoAuthError``; the boundary the test is about holds on
+        that path just as it does on the others.
         """
         hook = _make_hook_with_loki()
         error = {"code": 401, "message": f"token {_JWT_TOKEN} is not valid"}
         resp = _mock_response(200, {"calls": [], "error": error})
 
         with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException):
+            with pytest.raises(_AvitoAuthError):
                 hook._make_request(_JWT_TOKEN, 0, _DT_FROM)
 
         event = _only_event(hook)
+        assert event["outcome"] == "auth_error"
         assert _JWT_TOKEN in event["error_message"]
         # The two channels the guarantee does cover stay clean on the same event.
         assert _JWT_TOKEN not in event["request_headers"]["Authorization"]
@@ -3367,7 +3497,8 @@ _LEVEL_AND_BODY = [
         outcome="unexpected_error",
         level="error",
         body_travels=True,
-        raises=AttributeError,
+        # The body reaches the caller and `get_calls` fails unwrapping it.
+        raises=None,
     ),
     _Case(
         id="network_error",
@@ -3564,7 +3695,8 @@ _BASELINE_BODIES = [
     ("null_element", {"calls": [None]}),
     ("string_calls", {"calls": "abc"}),
     ("int_calls", {"calls": 5}),
-    ("api_error", {"error": {"code": 1002, "message": "bad"}}),
+    # A code no retry can change: one answer is the whole scenario.
+    ("api_error", {"error": {"code": 1001, "message": "bad"}}),
     ("non_dict_body", ["a", "b"]),
 ]
 
@@ -3623,7 +3755,7 @@ class TestBehaviourInvariant:
         )
 
         assert fingerprint[1] is AirflowException
-        assert fingerprint[2] == "Avito API returned 401 after token refresh"
+        assert fingerprint[2] == "Avito API refused authorization after token refresh"
         assert fingerprint[3] is _AvitoAuthError
 
 

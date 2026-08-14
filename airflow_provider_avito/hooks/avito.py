@@ -889,8 +889,12 @@ class AvitoHook(BaseHook):
     ) -> dict:
         """POST to callsByTime with retry on 429/5xx and _AvitoAuthError on 401.
 
-        On HTTP-200 responses with a non-empty ``response["error"]`` field,
-        raises AirflowException.
+        An HTTP-200 body is searched for a refusal by :func:`_find_error`, which
+        knows the three shapes Avito writes one into.  The code that comes with
+        it decides the fate of the attempt: a code from
+        :data:`_AUTH_ERROR_CODES` raises ``_AvitoAuthError``, so the caller
+        refreshes the token and retries exactly as it does for HTTP 401; any
+        other code raises ``AirflowException``.
 
         The pause before a retry is chosen by the response status: a 429 waits
         out the rate-limit window (:data:`_RATE_LIMIT_DELAY`), every other
@@ -979,10 +983,22 @@ class AvitoHook(BaseHook):
 
                     _classify_ok_body(event, data)
 
-                    error = data.get("error")
-                    if error:
+                    error = _find_error(data)
+                    if error is not None:
+                        # The code decides the fate of the attempt, and it is read
+                        # from the value `_summarize_error` returns; the event gets
+                        # a copy of the same pair. Control flow that read
+                        # `event[...]` would make the diagnostics schema part of
+                        # the export's behaviour.
+                        code, message = _summarize_error(error)
+                        event["error_code"], event["error_message"] = code, message
+                        if code in _AUTH_ERROR_CODES:
+                            event["outcome"] = "auth_error"
+                            raise _AvitoAuthError(
+                                "Avito API refused authorization: "
+                                f"{_describe_error_code(code)}"
+                            )
                         event["outcome"] = "api_error"
-                        event["error_code"], event["error_message"] = _summarize_error(error)
                         raise AirflowException(
                             f"Avito API returned HTTP-200 with error: {error}"
                         )
@@ -1142,11 +1158,18 @@ class AvitoHook(BaseHook):
         the single connection read and its caching to that helper).  Caches the
         OAuth token via ``_get_token``.
 
-        On HTTP 401 (``_AvitoAuthError``): resets ``self._token``, fetches a
-        fresh token, and retries the request exactly once.  If the retry also
-        returns 401 an ``AirflowException`` is raised.  The retry carries
-        ``after_refresh=True``, which is what tells a 401 that fixes itself
-        apart from one that means access is gone.
+        On a refused authorization (``_AvitoAuthError``): resets ``self._token``,
+        fetches a fresh token, and retries the request exactly once.  If the
+        retry is refused too an ``AirflowException`` is raised.  The retry
+        carries ``after_refresh=True``, which is what tells a refusal that fixes
+        itself apart from one that means access is gone.
+
+        Two answers start this cycle: HTTP 401, and an authorization code in the
+        body of an HTTP-200 answer (:data:`_AUTH_ERROR_CODES`).  The retry
+        follows the refresh immediately, without a pause: the quota may well
+        have been spent, and the ``429`` that says so has a pause of its own,
+        which is cheaper than holding every refresh for a minute that may buy
+        nothing.
         """
         client_id, client_secret = self._ensure_credentials()
 
@@ -1160,7 +1183,13 @@ class AvitoHook(BaseHook):
                 return self._make_request(new_token, offset, datetime_from, after_refresh=True)
             except _AvitoAuthError as e:
                 self._token = None  # ensure next invocation fetches fresh
-                raise AirflowException("Avito API returned 401 after token refresh") from e
+                # No transport status is named: the refusal reaches here both
+                # from HTTP 401 and from an authorization code inside an
+                # HTTP-200 body.  The status and the code are in the event and
+                # in the line the attempt itself logs.
+                raise AirflowException(
+                    "Avito API refused authorization after token refresh"
+                ) from e
 
     # ------------------------------------------------------------------
     # Public API
