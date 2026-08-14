@@ -31,6 +31,7 @@ from airflow_provider_avito.hooks.avito import (
     _bounded_header,
     _decoder_position,
     _event_level,
+    _find_error,
     _mask_token,
     _record_exception,
     _summarize_calls,
@@ -1273,6 +1274,114 @@ class TestSummarizeErrorPrivacy:
         error = {"code": 1, "message": _HostileStr("+79001234567 SEKRET")}
 
         assert _summarize_error(error) == (1, "<non-str message: _HostileStr>")
+
+
+# ---------------------------------------------------------------------------
+# Test _find_error
+# ---------------------------------------------------------------------------
+
+
+class _HostileBool:
+    """A value whose truthiness runs code that raises."""
+
+    def __bool__(self) -> bool:
+        raise RuntimeError("nope")
+
+
+class _HostileGetDict(dict):
+    """A ``dict`` subclass that answers a key lookup with an exception."""
+
+    def get(self, *args, **kwargs):
+        raise RuntimeError("nope")
+
+
+class _HostileKey:
+    """A key that collides with ``"calls"`` and raises when compared to it."""
+
+    def __hash__(self) -> int:
+        return hash("calls")
+
+    def __eq__(self, other) -> bool:
+        raise RuntimeError("nope")
+
+
+class TestFindError:
+    def test_wrapped_error_is_found(self):
+        error = {"code": 1003, "message": "внутренняя ошибка"}
+
+        assert _find_error({"result": {"error": error}}) is error
+
+    def test_flat_error_is_found(self):
+        error = {"code": 1002, "message": "unauthorized"}
+
+        assert _find_error({"error": error}) is error
+
+    def test_open_api_error_old_is_found(self):
+        body = {"result": {"code": 404, "message": "not found"}}
+
+        assert _find_error(body) is body["result"]
+
+    def test_a_successful_body_carries_no_error(self):
+        assert _find_error({"result": {"calls": []}}) is None
+        assert _find_error({"result": {"calls": [{"id": 1}]}}) is None
+        assert _find_error({"calls": [{"id": 1}]}) is None
+
+    def test_a_non_dict_error_value_is_still_an_error(self):
+        assert _find_error({"error": ["boom"]}) == ["boom"]
+        assert _find_error({"result": {"error": "boom"}}) == "boom"
+
+    def test_a_falsy_error_value_is_not_an_error(self):
+        assert _find_error({"error": {}}) is None
+        assert _find_error({"error": None}) is None
+        assert _find_error({"result": {"error": {}, "calls": []}}) is None
+
+    def test_a_page_carrying_a_code_of_its_own_is_not_an_error(self):
+        """``calls`` present means a page, whatever else sits beside it."""
+        assert _find_error({"result": {"calls": [{"id": 1}], "code": 0}}) is None
+
+    def test_the_wrapped_shape_wins_over_the_flat_one(self):
+        wrapped = {"code": 1003, "message": "wrapped"}
+        body = {"result": {"error": wrapped}, "error": {"code": 1, "message": "flat"}}
+
+        assert _find_error(body) is wrapped
+
+    def test_an_empty_body_is_not_an_error(self):
+        assert _find_error({}) is None
+        assert _find_error({"result": {}}) is None
+
+    def test_the_third_shape_needs_both_keys(self):
+        assert _find_error({"result": {"code": 1}}) is None
+        assert _find_error({"result": {"message": "m"}}) is None
+
+    def test_the_third_shape_is_read_only_inside_result(self):
+        assert _find_error({"code": 1, "message": "m"}) is None
+
+    def test_the_third_shape_yields_to_calls(self):
+        assert _find_error({"result": {"code": 1, "message": "m", "calls": []}}) is None
+
+    def test_a_non_dict_body_carries_no_error(self):
+        assert _find_error(None) is None
+        assert _find_error([]) is None
+        assert _find_error([{"error": {"code": 1}}]) is None
+        assert _find_error("boom") is None
+        assert _find_error(42) is None
+
+    def test_a_result_of_a_non_dict_type_is_read_at_the_top_level_only(self):
+        assert _find_error({"result": "boom"}) is None
+        assert _find_error({"result": None, "error": {"code": 1}}) == {"code": 1}
+
+    def test_a_value_whose_truthiness_raises_is_not_an_error(self):
+        assert _find_error({"error": _HostileBool()}) is None
+        assert _find_error({"result": {"error": _HostileBool()}}) is None
+
+    def test_a_body_whose_get_raises_is_not_an_error(self):
+        assert _find_error(_HostileGetDict(error={"code": 1})) is None
+        assert _find_error({"result": _HostileGetDict(error={"code": 1})}) is None
+
+    def test_a_key_whose_comparison_raises_is_not_an_error(self):
+        body = {"result": {_HostileKey(): 1, "code": 1, "message": "m"}}
+
+        assert _find_error(body) is None
 
 
 # ---------------------------------------------------------------------------

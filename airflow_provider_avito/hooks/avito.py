@@ -298,6 +298,55 @@ def _summarize_error(error: object) -> tuple[int | None, str | None]:
     return code, _truncate(message)
 
 
+def _find_error(data: object) -> object | None:
+    """Return the ``error`` object a raw body carries, or ``None``.
+
+    Avito writes a refusal into three shapes, and this is the whole list — not
+    every shape the specification describes:
+
+    * ``{"result": {"error": {…}}}`` — ``InternalError``/``OpenApiError``.
+      Checked first, because this is the shape the endpoint sends in practice.
+    * ``{"error": {…}}`` — ``CpaError``, the shape ``swagger.json`` documents
+      for ``callsByTime``.
+    * ``{"result": {"code": …, "message": …}}`` — ``OpenApiErrorOld``.  Both
+      keys are required and ``calls`` must be absent, so that ``{"result": {}}``
+      stays a body without ``calls`` rather than an error without a code.  No
+      response of this shape has arrived from this endpoint yet; it is here
+      because the specification describes it.
+
+    Only the ``result`` key is unwrapped for the third shape: ``code`` and
+    ``message`` at the top level belong to no described shape.
+
+    The first two shapes are taken on truthiness rather than on
+    ``isinstance(dict)``, so a non-dict ``error`` is still an error and
+    :func:`_summarize_error` describes it by its type.
+
+    Never raises.  The body normally comes from ``resp.json()`` and holds
+    standard types, but the same path runs against a substituted response, so
+    ``dict.get`` of a subclass, the ``in`` test and the truthiness of a value
+    can each run code of their own.  All three live inside one ``try``, and a
+    body that refuses to be read carries no error anyone can name — that is
+    ``None``, not an exception.
+    """
+    try:
+        if not isinstance(data, dict):
+            return None
+        result = data.get("result")
+        if isinstance(result, dict):
+            error = result.get("error")
+            if error:
+                return error
+        error = data.get("error")
+        if error:
+            return error
+        if isinstance(result, dict) and "calls" not in result:
+            if "code" in result and "message" in result:
+                return result
+        return None
+    except Exception:
+        return None
+
+
 def _bounded_header(value: object) -> str | None:
     """Bound a response header value to a short, diagnostics-sized string.
 
