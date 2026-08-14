@@ -889,19 +889,31 @@ class AvitoHook(BaseHook):
     ) -> dict:
         """POST to callsByTime with retry on 429/5xx and _AvitoAuthError on 401.
 
-        An HTTP-200 body is searched for a refusal by :func:`_find_error`, which
-        knows the three shapes Avito writes one into.  The code that comes with
-        it decides the fate of the attempt: a code from
-        :data:`_AUTH_ERROR_CODES` raises ``_AvitoAuthError``, so the caller
-        refreshes the token and retries exactly as it does for HTTP 401; any
-        other code raises ``AirflowException``.
+        An HTTP-200 body is asked two questions in order: does it carry an
+        error, and is its ``calls`` the list it promises.  :func:`_find_error`
+        answers the first one, knowing the three shapes Avito writes a refusal
+        into.
 
-        The pause before a retry is chosen by the response status: a 429 waits
-        out the rate-limit window (:data:`_RATE_LIMIT_DELAY`), every other
-        retryable status walks the short backoff ladder
-        :data:`_BACKOFF_DELAYS`.  The attempt count is the same for every status
+        The code that comes with the error decides the fate of the attempt.  A
+        code from :data:`_AUTH_ERROR_CODES` raises ``_AvitoAuthError``, so the
+        caller refreshes the token and retries exactly as it does for HTTP 401.
+        A code from :data:`_FATAL_ERROR_CODES` raises ``AirflowException`` where
+        it is read: the request itself is what the server refuses, and a repeat
+        brings back the same answer.  Everything else — a known transient code,
+        an unknown code, no code at all — is retried while attempts remain, and
+        raises ``AirflowException`` on the last one.  An unknown code counts as
+        transient by default: the price of guessing wrong is lost minutes, not
+        lost data.
+
+        The pause before a retry is chosen by the answer.  A 429 and an error in
+        an HTTP-200 body both wait out the rate-limit window
+        (:data:`_RATE_LIMIT_DELAY`): a 200 means the request reached the backend
+        and spent the quota.  Every other retryable status walks the short
+        backoff ladder :data:`_BACKOFF_DELAYS` — a real 5xx is a refusal from
+        the layer in front of the business logic, where the quota counter is
+        most likely untouched.  The attempt count is the same for every answer
         and comes from the length of that ladder, so shortening it cuts the
-        retries on 429 as well.
+        retries on 429 and on an error in the body as well.
 
         ``after_refresh`` tells the event which call of the auth cycle this is:
         the caller sets it on the retry that follows a token refresh.  Each call
@@ -973,6 +985,12 @@ class AvitoHook(BaseHook):
                 _stamp_duration(event, started)
                 event["http_status"] = resp.status_code
 
+                # One chain, not a run of separate `if`s: the 200 branch has a
+                # path that neither returns nor raises — it names a pause and
+                # leaves for `time.sleep` at the foot of the loop. A separate
+                # `if` for each status would carry that path on into the checks
+                # below, where 200 belongs to no status set, and the last
+                # `else` would relabel the attempt `http_error` and raise.
                 if resp.status_code == 200:
                     try:
                         data = resp.json()
@@ -999,20 +1017,25 @@ class AvitoHook(BaseHook):
                                 f"{_describe_error_code(code)}"
                             )
                         event["outcome"] = "api_error"
-                        raise AirflowException(
-                            f"Avito API returned HTTP-200 with error: {error}"
-                        )
-                    return data
+                        if code in _FATAL_ERROR_CODES or attempt >= max_attempts - 1:
+                            raise AirflowException(
+                                f"Avito API returned HTTP-200 with error: {error}"
+                            )
+                        # An error in a 200 means the request reached the
+                        # backend and spent the quota, so the wait is the
+                        # rate-limit window rather than a rung of the ladder.
+                        retry_delay = _RATE_LIMIT_DELAY
+                    else:
+                        return data
 
-                if resp.status_code == 401:
+                elif resp.status_code == 401:
                     event["outcome"] = "auth_error"
                     raise _AvitoAuthError("Avito API returned 401 Unauthorized")
 
-                rate_limited = resp.status_code == 429
-                if rate_limited:
-                    _record_rate_limit(event, resp)
-
-                if resp.status_code in _RETRY_STATUSES:
+                elif resp.status_code in _RETRY_STATUSES:
+                    rate_limited = resp.status_code == 429
+                    if rate_limited:
+                        _record_rate_limit(event, resp)
                     event["outcome"] = "retryable_error"
                     if attempt < max_attempts - 1:
                         retry_delay = (
@@ -1064,8 +1087,10 @@ class AvitoHook(BaseHook):
                             type(diag_error).__name__,
                         )
 
-            # Reached only on the non-final retryable-status branch: the event is
-            # already pushed, so a Loki outage never delays its visibility.
+            # Reached only where an attempt named a pause — a non-final
+            # retryable status or a non-final retryable code in a 200 body. The
+            # event is already pushed, so a Loki outage never delays its
+            # visibility.
             time.sleep(retry_delay)
 
     # ------------------------------------------------------------------

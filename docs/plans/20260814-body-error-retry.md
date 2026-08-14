@@ -594,33 +594,33 @@ CHANGELOG нужно назвать именно эту величину, а н�
 - Modify: `airflow_provider_avito/hooks/avito.py`
 - Modify: `tests/test_hook.py`
 
-- [ ] развести нефатальные коды: фатальный → `AirflowException` без пауз;
+- [x] развести нефатальные коды: фатальный → `AirflowException` без пауз;
       остальное → `retry_delay = _RATE_LIMIT_DELAY` при оставшихся попытках либо
       `AirflowException` на последней
-- [ ] закрыть цепочку статусов так, чтобы путь с назначенной паузой не
+- [x] закрыть цепочку статусов так, чтобы путь с назначенной паузой не
       проваливался в ветку `http_error` (см. «Требование к структуре»), и
       объяснить выбранный способ комментарием
-- [ ] обновить докстроку `_make_request`: три вопроса к телу, деление кодов,
+- [x] обновить докстроку `_make_request`: три вопроса к телу, деление кодов,
       причина паузы в 62 с именно для `HTTP 200`
-- [ ] обновить `test_the_key_set_is_the_same_whatever_happened` (`:2021`): код
+- [x] обновить `test_the_key_set_is_the_same_whatever_happened` (`:2021`): код
       `7` теперь ретраится, а `side_effect` даёт три ответа — нужен фатальный
       код либо полная последовательность с `patch("time.sleep")`
-- [ ] обновить `test_non_dict_api_error_is_described_by_type` (`:2162`):
+- [x] обновить `test_non_dict_api_error_is_described_by_type` (`:2162`):
       `{"error": ["boom"]}` даёт `code=None` → ретрай; нужен `patch("time.sleep")`
       и чтение событий через `_events`, а не `_only_event`
-- [ ] обновить `test_error_overrides_empty_shape` (`:2173`): код `7` ретраится
-- [ ] обновить `TestMakeRequestEventPrivacy.test_the_authorization_header_carries_a_mask_whatever_the_outcome`
+- [x] обновить `test_error_overrides_empty_shape` (`:2173`): код `7` ретраится
+- [x] обновить `TestMakeRequestEventPrivacy.test_the_authorization_header_carries_a_mask_whatever_the_outcome`
       (`:2421`, строка с `{"code": 1, "message": "m"}`) — код `1` ретраится
-- [ ] обновить строку `api_error` в таблице `_LEVEL_AND_BODY` (`:3153`): код `1`
+- [x] обновить строку `api_error` в таблице `_LEVEL_AND_BODY` (`:3153`): код `1`
       ретраится — нужен второй ответ либо фатальный код
-- [ ] написать тесты ретраев с `patch("time.sleep")`: `1003` четыре раза →
+- [x] написать тесты ретраев с `patch("time.sleep")`: `1003` четыре раза →
       `AirflowException` и ровно три паузы, каждая `62`; `1003` затем успешная
       страница → тело возвращается, ровно одна пауза `62`
-- [ ] написать тест структурной ловушки: в сценарии «`1003` → успех»
+- [x] написать тест структурной ловушки: в сценарии «`1003` → успех»
       последовательность исходов событий равна `["api_error", "success"]`, а
       `http_status` первого события — `200`
-- [ ] написать тест, что фатальный код не вызывает `time.sleep` ни разу
-- [ ] запустить `.venv/bin/pytest -q` — зелёные перед задачей 5
+- [x] написать тест, что фатальный код не вызывает `time.sleep` ни разу
+- [x] запустить `.venv/bin/pytest -q` — зелёные перед задачей 5
 
 ### Task 5: Непригодное тело роняет таск
 

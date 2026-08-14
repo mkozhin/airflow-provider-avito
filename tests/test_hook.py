@@ -238,6 +238,50 @@ class TestMakeRequestRetry:
                 hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
         assert post.call_count == 1
 
+    def test_a_transient_code_is_retried_until_the_attempts_run_out(self):
+        """Code 1003 is a timeout inside Avito: worth repeating, then worth failing."""
+        hook = _make_hook()
+        resp = _mock_response(200, {"result": {"error": {"code": 1003, "message": "timeout"}}})
+        with patch("requests.post", return_value=resp) as post:
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(AirflowException, match="error"):
+                    hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert post.call_count == 4
+        # An error in a 200 spent the quota, so every pause is the window.
+        assert _sleep_delays(mock_sleep) == [62, 62, 62]
+
+    def test_a_transient_code_gives_way_to_the_page_that_follows_it(self):
+        hook = _make_hook()
+        failed = _mock_response(200, {"result": {"error": {"code": 1003, "message": "timeout"}}})
+        page = {"calls": [_sample_call()]}
+        with patch("requests.post", side_effect=[failed, _mock_response(200, page)]):
+            with patch("time.sleep") as mock_sleep:
+                result = hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert result == page
+        assert _sleep_delays(mock_sleep) == [62]
+
+    def test_an_unknown_code_is_retried_too(self):
+        """A code the specification does not name costs minutes, not data."""
+        hook = _make_hook()
+        failed = _mock_response(200, {"error": {"code": 1099, "message": "who knows"}})
+        page = {"calls": []}
+        with patch("requests.post", side_effect=[failed, _mock_response(200, page)]):
+            with patch("time.sleep") as mock_sleep:
+                result = hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert result == page
+        assert _sleep_delays(mock_sleep) == [62]
+
+    @pytest.mark.parametrize("code", sorted(_FATAL_ERROR_CODES))
+    def test_a_fatal_code_costs_no_pause_at_all(self, code):
+        hook = _make_hook()
+        resp = _mock_response(200, {"error": {"code": code, "message": "bad"}})
+        with patch("requests.post", return_value=resp) as post:
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(AirflowException, match="error"):
+                    hook._make_request("tok", 0, "2026-06-09T00:00:00+03:00")
+        assert post.call_count == 1
+        mock_sleep.assert_not_called()
+
     def test_nonretryable_4xx_raises(self):
         hook = _make_hook()
         resp = _mock_response(400)
@@ -2171,7 +2215,9 @@ class TestMakeRequestEventOutcomes:
     def test_the_key_set_is_the_same_whatever_happened(self):
         """One dashboard reads every event, so the shape cannot depend on the outcome."""
         hook = _make_hook_with_loki()
-        error_body = {"calls": [], "error": {"code": 7, "message": "nope"}}
+        # A fatal code, so that the api_error attempt is the only one of its
+        # kind: a retryable code would answer with four events instead of one.
+        error_body = {"calls": [], "error": {"code": 1001, "message": "nope"}}
         responses = [
             _mock_response(200, {"calls": [_sample_call()]}),
             _mock_response(200, error_body),
@@ -2334,23 +2380,44 @@ class TestMakeRequestEventOutcomes:
         assert event["error_message"] == "not found"
 
     def test_non_dict_api_error_is_described_by_type(self):
+        """An error without a code is retried, and every attempt describes it the same."""
         hook = _make_hook_with_loki()
         resp = _mock_response(200, {"error": ["boom"]})
         with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException, match="error"):
+            with patch("time.sleep"):
+                with pytest.raises(AirflowException, match="error"):
+                    hook._make_request("tok", 0, _DT_FROM)
+        for event in _events(hook):
+            assert event["outcome"] == "api_error"
+            assert event["error_code"] is None
+            assert event["error_message"] == "<non-dict error: list>"
+
+    def test_a_retried_body_error_never_becomes_an_http_error(self):
+        """The pause leaves the status checks behind instead of falling through them.
+
+        A 200 belongs to no status set below the branch that reads it, so an
+        attempt that walked on would end in the branch for an unexpected
+        status: outcome `http_error` and an exception where a pause was due.
+        """
+        hook = _make_hook_with_loki()
+        failed = _mock_response(200, {"result": {"error": {"code": 1003, "message": "t"}}})
+        page = _mock_response(200, {"calls": [_sample_call()]})
+        with patch("requests.post", side_effect=[failed, page]):
+            with patch("time.sleep"):
                 hook._make_request("tok", 0, _DT_FROM)
-        event = _only_event(hook)
-        assert event["outcome"] == "api_error"
-        assert event["error_code"] is None
-        assert event["error_message"] == "<non-dict error: list>"
+        events = _events(hook)
+        assert [event["outcome"] for event in events] == ["api_error", "success"]
+        assert events[0]["http_status"] == 200
+        assert events[0]["error_code"] == 1003
 
     def test_error_overrides_empty_shape(self):
         hook = _make_hook_with_loki()
         resp = _mock_response(200, {"error": {"code": 7, "message": "nope"}})
         with patch("requests.post", return_value=resp):
-            with pytest.raises(AirflowException):
-                hook._make_request("tok", 0, _DT_FROM)
-        event = _only_event(hook)
+            with patch("time.sleep"):
+                with pytest.raises(AirflowException):
+                    hook._make_request("tok", 0, _DT_FROM)
+        event = _events(hook)[0]
         assert event["outcome"] == "api_error"
         assert event["calls_shape_ok"] is False
 
@@ -2594,8 +2661,12 @@ class TestMakeRequestEventPrivacy:
         [
             (lambda: {"return_value": _mock_response(200, {"calls": [_sample_call()]})}, None),
             (
+                # A fatal code: the attempt ends where it is read, so the one
+                # answer this row gives is the one event it checks.
                 lambda: {
-                    "return_value": _mock_response(200, {"error": {"code": 1, "message": "m"}})
+                    "return_value": _mock_response(
+                        200, {"error": {"code": 1001, "message": "m"}}
+                    )
                 },
                 AirflowException,
             ),
@@ -3433,7 +3504,8 @@ _LEVEL_AND_BODY = [
         offset=0,
         after_refresh=False,
         answers=lambda: [
-            _mock_response(200, _marked({"calls": [], "error": {"code": 1, "message": "no"}}))
+            # A fatal code, so one answer covers the whole call.
+            _mock_response(200, _marked({"calls": [], "error": {"code": 1001, "message": "no"}}))
         ],
         index=0,
         outcome="api_error",
