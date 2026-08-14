@@ -39,6 +39,10 @@ Three things it settles that the code depends on:
   the 401 and 5xx handling in `_make_request` is this provider's own convention.
   The declared answer is `{calls, error}` at the top level while the API sends
   `{result: {calls, error}}` in practice, which is why `get_calls` unwraps both.
+  `error` lives in the same two wrappers as `calls`, and the wrapped one is what
+  arrives in practice; a third shape the document describes for other operations,
+  `OpenApiErrorOld` (`{result: {code, message}}`), is read as well. The three
+  together are the whole list `_find_error` knows.
 
 ## Key seams (architectural boundaries)
 
@@ -71,13 +75,51 @@ replaced with `_`. Applied in both `Account.__post_init__` and
 `AccountCredentials.__post_init__`. Matching in `_get_credentials` is always
 sanitised-to-sanitised.
 
+### `_find_error(data: object) -> object | None`
+Module-level function in `hooks/avito.py`. Single point of knowledge about where
+a refusal hides in an answer: the wrapped `{result: {error}}`, the flat `{error}`
+and `OpenApiErrorOld`'s `{result: {code, message}}`, which needs both keys and an
+absent `calls` so that `{"result": {}}` stays a body without a page rather than
+an error without a code. Never raises — a body that refuses to be read carries no
+error anyone can name, and that is `None`.
+
+The code that comes with the error decides the fate of the attempt, and three
+sets divide the codes between them. One `code` field carries two vocabularies —
+`CpaError`'s business codes and the HTTP-shaped ones of the other schemas — and
+each set holds both spellings of the same meaning:
+
+| Set | Codes | What `_make_request` does |
+|---|---|---|
+| `_AUTH_ERROR_CODES` | `1002`, `401` | raises `_AvitoAuthError`, so the answer takes the same path as HTTP 401: refresh the token, repeat once |
+| `_FATAL_ERROR_CODES` | `1000`, `1001`, `1004`, `400`, `404` | raises `AirflowException` where it is read — the server refuses the request itself, and a repeat brings back the same answer |
+| everything else | `1003`, `429`, `500`, an unnamed code, no code at all | waits out the rate-limit window and repeats while attempts remain; raises on the last one |
+
+An unknown code is transient by default: the price of guessing wrong is lost
+minutes, not lost data. `429` and `500` stay retryable for the same reason they
+are retryable as statuses — in a body they say the same thing. The pause is
+`_RATE_LIMIT_DELAY` rather than a rung of `_BACKOFF_DELAYS`, because an HTTP 200
+means the request reached the backend and spent the quota.
+
+Only a body whose `calls` is a list of dicts — the empty list of a period without
+calls included — is returned to `get_calls`. Every other one ends the attempt
+with an `AirflowException` naming the `payload_kind` that describes it, so a zero
+the provider could not read is never handed on as a zero the API reported.
+
 ### `AvitoHook._request_calls_page(offset, datetime_from) -> dict`
 Private method that owns the full **auth-lifecycle** for one callsByTime page:
 - Lazily caches `_credentials` — `_get_credentials` is called at most once per
   hook instance regardless of page count.
 - Caches the OAuth token via `_get_token`.
-- On HTTP 401 (`_AvitoAuthError`): resets `self._token`, fetches a fresh token,
-  retries exactly once with `after_refresh=True`. Second 401 → `AirflowException`.
+- On a refused authorization (`_AvitoAuthError`) — HTTP 401, or a code from
+  `_AUTH_ERROR_CODES` inside an HTTP-200 body: resets `self._token`, fetches a
+  fresh token, retries exactly once with `after_refresh=True`. A second refusal →
+  `AirflowException` whose text names no transport status, since the refusal
+  reaches it from both answers; the status and the code are in the event and in
+  the line the attempt itself logs.
+
+The retry follows the refresh immediately, without a pause. The quota may well
+have been spent, and the `429` that says so carries a pause of its own — which is
+cheaper than holding every refresh for a minute that may buy nothing.
 
 `after_refresh` is the one thing the auth cycle tells the diagnostic event: each
 call keeps its own retry count and a 401 can land on any attempt of either, so
@@ -124,7 +166,8 @@ precedes the push, so with `loki=None`, and equally once `enabled` has gone
 false, the raw answer is never decoded for an event that has nowhere to go.
 What that saves is the decode and the bounded copy, not the transfer: `requests`
 holds the whole answer in memory before `_make_request` sees it, and the 4xx
-branch reads `resp.text[:200]` for the exception message either way.
+branch parses the answer through `_find_error` for its exception message either
+way.
 
 Interruptions of the task itself are outside that guard and travel on:
 `KeyboardInterrupt`, `SystemExit`, `AirflowTaskTimeout` and
@@ -148,12 +191,24 @@ keys hold nested objects — `request_headers` and `request_body`, the request a
 it went out — which `| json` in LogQL flattens with an underscore
 (`request_body_offset`, `request_headers_Authorization`).
 
+Classifying a body is no longer purely observational. `_summarize_calls`'s shape
+answer decides whether the export may go on reading, and `_summarize_error`'s
+code decides the fate of the attempt — neither helper raises, and neither depends
+on Loki, but both answers steer control flow. The values steering it are the ones
+the helpers returned, never `event["calls_shape_ok"]` or `event["error_code"]`
+read back: the event gets a copy, so that editing the set of diagnostic fields
+does not edit what the provider does.
+
 `_event_level` decides the event's `level` and, by the same table, its content
 policy: an intelligible answer (records on the page, or the empty page that ends
 pagination) stays `info` and its body is never read, while every other level
 sends `response_body` — the answer as it came, bounded to `_BODY_LIMIT` by
 `_bounded_body`. Moving a row between levels changes what leaves the process, not
-only how Grafana colours it. Treat a body that travels as arbitrary sensitive
+only how Grafana colours it. An error in an HTTP-200 body is read the way a
+retryable status is, with the code as the second question: an attempt left and a
+code outside `_FATAL_ERROR_CODES` still has a repeat ahead of it and stays
+`warn`, while a fatal code has nothing ahead of it at any attempt. Treat a body
+that travels as arbitrary sensitive
 data: the `error.details` shape carries phone numbers and recording URLs, and an
 anomalous answer that still holds recognised records sends those records too.
 
@@ -166,12 +221,15 @@ from the server's own words — `error_message`
 and `rate_limit_*` — are bounded but not redacted: a token the API writes into
 `error.message` reaches the event. That is a deliberate boundary — such a message
 answers a request made with that same token, which by then has usually been
-rejected.
+rejected. The boundary covers the task log by the same reasoning: the line an
+unsuccessful attempt logs and the text of the exception that ends the page both
+carry that same `message`, bounded and word for word.
 
-Exception texts stay inside the hook: they are written for the task log and
-render the API `error` object whole, a slice of the body, or the environment's
-proxy URL with its credentials, so `_record_exception` records only the
-exception's type. The one free-text field a parse failure fills,
+Exception texts stay inside the hook, and `_record_exception` records only the
+exception's type. The texts an answer produces — the 200 branch and the 4xx one —
+are assembled from parsed fields, the code with its reading and the server's
+`message`; a network failure renders whatever was in flight, and for it that is
+the environment's proxy URL with its credentials. The one free-text field a parse failure fills,
 `exception_message`, is worded from `_DECODER_MESSAGES` — an allowlist of the
 standard decoder's own literals — plus a position; a message the decoder worded
 any other way becomes `<other decoder message>`, since the pure-Python scanner
@@ -186,7 +244,7 @@ them.
 | `get_accounts` | catch-all → return `[]` (callers must tolerate empty list) |
 | `_get_credentials` | raise `AirflowException` with a message containing `'client_id'` (missing creds) or the `account_id` value (not found / missing) |
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |
-| `_request_calls_page` | raises `AirflowException` on second consecutive 401; other HTTP errors propagate from `_make_request`. A 429 waits out the declared rate-limit window, so exhausting the attempts sleeps through one window per retry — three of them — and the path through a token refresh doubles that, being two `_make_request` calls each with its own attempt budget; network time lies on top |
+| `_request_calls_page` | raises `AirflowException` on a second consecutive refused authorization; other HTTP errors propagate from `_make_request`. A 429 and an error in an HTTP-200 body both wait out the declared rate-limit window, so exhausting the attempts sleeps through one window per retry — three of them — and the path through a token refresh doubles that, being two `_make_request` calls each with its own attempt budget: 372 s of sleep for one page at the limit. On top of it lie up to eight requests at `timeout=30`, the token request and the synchronous pushes to Loki, so the extreme case for a single page runs past ten minutes |
 | `_resolve_account_id` | a connection-read error propagates and aborts the export (never a silent `None`) |
 | Diagnostics helpers in the `finally` guard | `_emit_event` — `_event_level`, `_bounded_body` and the push itself — runs inside one `try`, so a raise from any of them drops the event with one DEBUG line naming the type — no WARNING, and the circuit breaker stays closed, unlike a push failure. The exception in flight is untouched |
-| `LokiClient.push` | catch-all → one WARNING, then permanently disabled. Diagnostics observe control flow, never steer it: every exception leaving `_make_request` keeps its type, message and `__cause__`, and a push failure changes neither. The one observable cost is wall-clock — the push is synchronous with a 2 s connect and 3 s read timeout, so an unresponsive Loki holds a single attempt for ~5 s before the circuit breaker fires; the read half bounds the quiet between bytes rather than the whole exchange, so a dribbling answer can hold it longer |
+| `LokiClient.push` | catch-all → one WARNING, then permanently disabled. A diagnostics failure never steers control flow: every exception leaving `_make_request` keeps its type, message and `__cause__`, and a push failure changes neither. What the classification helpers answer does decide whether the export goes on, but the decision is taken on the value a helper returned, never on the event. The one observable cost is wall-clock — the push is synchronous with a 2 s connect and 3 s read timeout, so an unresponsive Loki holds a single attempt for ~5 s before the circuit breaker fires; the read half bounds the quiet between bytes rather than the whole exchange, so a dribbling answer can hold it longer |
