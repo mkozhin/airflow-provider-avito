@@ -1,6 +1,6 @@
 # airflow-provider-avito
 
-Apache Airflow провайдер для [Avito CPA](https://developers.avito.ru/api-catalog/cpa/documentation) — сбор статистики звонков с рекламной платформы Авито.
+Apache Airflow провайдер для [Avito CPA](https://www.avito.ru/developers/api-catalog/cpa/documentation#operation/getCallsByTimeV2) — сбор статистики звонков с рекламной платформы Авито.
 
 ---
 
