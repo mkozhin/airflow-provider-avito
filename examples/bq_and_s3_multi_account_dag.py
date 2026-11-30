@@ -12,17 +12,21 @@ ensure_gcs_bucket ─┘
 Внутри каждого `TaskGroup` (`cabinet_{account_id}`):
 
 ```
-collect → make_gcs_params → upload_gcs → load_bq  ↘
-          make_s3_params  → upload_s3              cleanup
+collect → make_gcs_params → upload_gcs → load_bq
+          make_s3_params  → upload_s3
+
+[upload_gcs, load_bq, upload_s3] → cleanup
 ```
 
 ## Каждый кабинет
 
-- хранит файлы в отдельной папке: `{BASE_DIR}/{account_id}/{run_id}/{date}.json`
+- хранит файлы в отдельной папке: `{BASE_DIR}/{dag_id}/{account_id}/{run_id}/{date}.json`
 - кладёт промежуточные файлы в GCS: `{GCS_PREFIX}/{account_id}/{run_id}/{date}.json`
 - загружает в отдельную BQ таблицу: `{BQ_TABLE}_{account_id}${YYYYMMDD}`
 - кладёт в S3: `{S3_PREFIX}/{account_id}/_year=.../_month=.../_day=.../_date=.../{date}.json`
-- чистит только свою папку после завершения загрузок
+- после завершения загрузок чистит только свою папку (берёт её из `path`, который вернул `collect`)
+
+В GCS- и S3-ключах `dag_id` нет: копиям этого DAG задавайте разные `GCS_PREFIX` и `S3_PREFIX`.
 
 ## Формат extra в Airflow connection (мульти-аккаунт)
 
@@ -189,14 +193,10 @@ def avito_to_bq_and_s3_multi_account():
         return params
 
     @task(trigger_rule="all_done")
-    def cleanup(results: list[dict], account_id: str, **context) -> None:
-        if not results:
-            return
-        sid = safe_id(context["run_id"])
-        run_dir = os.path.join(BASE_DIR, account_id, sid)
-        if not os.path.isdir(run_dir):
-            return
-        shutil.rmtree(run_dir)
+    def cleanup(results: list[dict] | None) -> None:
+        for run_dir in {os.path.dirname(r["path"]) for r in results or []}:
+            if os.path.isdir(run_dir):
+                shutil.rmtree(run_dir)
 
     def make_cabinet_group(account: Account, bucket_ready) -> None:
         acc_id = account.id
@@ -246,7 +246,9 @@ def avito_to_bq_and_s3_multi_account():
 
             bucket_ready >> collect >> [gcs_params, bq_params, s3_params]
             gcs_done >> bq_done
-            [bq_done, s3_done] >> cleanup(results, account_id=acc_id)
+            # upload_gcs напрямую: при падении одной из загрузок load_bq сразу получает
+            # upstream_failed, пока остальные загрузки ещё читают файлы.
+            [gcs_done, bq_done, s3_done] >> cleanup(results)
 
     bucket_ready = ensure_gcs_bucket()
     accounts = get_accounts(AVITO_CONN_ID)

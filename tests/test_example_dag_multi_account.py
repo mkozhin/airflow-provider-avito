@@ -5,7 +5,11 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
+from airflow.models import BaseOperator
 
 from airflow_provider_avito.hooks.avito import Account
 
@@ -32,6 +36,40 @@ _MISSING_PROVIDERS = [
 ]
 
 
+class _StubTransferOperator(BaseOperator):
+    """Stand-in for the GCS / BigQuery / S3 operators that creates real tasks.
+
+    ``partial()`` and ``expand_kwargs()`` accept only arguments named in ``__init__``,
+    hence the explicit list.
+    """
+
+    def __init__(
+        self,
+        *,
+        gcp_conn_id=None,
+        aws_conn_id=None,
+        bucket=None,
+        dest_bucket=None,
+        replace=None,
+        src=None,
+        dst=None,
+        filename=None,
+        dest_key=None,
+        source_objects=None,
+        destination_project_dataset_table=None,
+        schema_fields=None,
+        source_format=None,
+        write_disposition=None,
+        create_disposition=None,
+        time_partitioning=None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+
+    def execute(self, context):
+        raise NotImplementedError
+
+
 def _make_provider_stubs() -> dict[str, types.ModuleType]:
     """Build a dict of stub modules to inject into sys.modules."""
     stubs: dict[str, types.ModuleType] = {}
@@ -49,19 +87,13 @@ def _make_provider_stubs() -> dict[str, types.ModuleType]:
     gcs_mod.GCSHook = MagicMock(name="GCSHook")
 
     gcs_to_bq_mod = _get("airflow.providers.google.cloud.transfers.gcs_to_bigquery")
-    GCSToBQ = MagicMock(name="GCSToBigQueryOperator")
-    GCSToBQ.partial = MagicMock(return_value=MagicMock())
-    gcs_to_bq_mod.GCSToBigQueryOperator = GCSToBQ
+    gcs_to_bq_mod.GCSToBigQueryOperator = _StubTransferOperator
 
     local_to_gcs_mod = _get("airflow.providers.google.cloud.transfers.local_to_gcs")
-    LocalToGCS = MagicMock(name="LocalFilesystemToGCSOperator")
-    LocalToGCS.partial = MagicMock(return_value=MagicMock())
-    local_to_gcs_mod.LocalFilesystemToGCSOperator = LocalToGCS
+    local_to_gcs_mod.LocalFilesystemToGCSOperator = _StubTransferOperator
 
     s3_mod = _get("airflow.providers.amazon.aws.transfers.local_to_s3")
-    LocalToS3 = MagicMock(name="LocalFilesystemToS3Operator")
-    LocalToS3.partial = MagicMock(return_value=MagicMock())
-    s3_mod.LocalFilesystemToS3Operator = LocalToS3
+    s3_mod.LocalFilesystemToS3Operator = _StubTransferOperator
 
     return stubs
 
@@ -152,3 +184,94 @@ class TestMultiAccountDagTaskGroups:
         task_group_ids = set(dag_obj.task_group_dict.keys())
         assert "cabinet_a_b" in task_group_ids
         assert "cabinet_c_d" in task_group_ids
+
+
+def _get_cleanup_task():
+    """Return the cabinet_aa.cleanup task of the example DAG."""
+    mod = _import_dag_module([Account(id="aa")])
+    return _get_dag_obj(mod).task_dict["cabinet_aa.cleanup"]
+
+
+def _get_cleanup_callable():
+    """Return the raw python function behind the cabinet_aa.cleanup task."""
+    return _get_cleanup_task().python_callable
+
+
+def _make_run_files(run_dir) -> list[dict]:
+    """Create one file per date in run_dir and return collect-like XCom results."""
+    run_dir.mkdir(parents=True)
+    results = []
+    for d in ("2026-01-01", "2026-01-02"):
+        path = run_dir / f"{d}.json"
+        path.write_text("{}")
+        results.append({"date": d, "path": str(path)})
+    return results
+
+
+class TestMultiAccountDagCleanup:
+    """cleanup removes exactly the folders referenced by the paths from XCom."""
+
+    def test_cleanup_removes_dir_taken_from_path(self, tmp_path):
+        """The folder holding the returned paths is removed."""
+        run_dir = tmp_path / "dag_a" / "aa" / "run"
+        results = _make_run_files(run_dir)
+
+        _get_cleanup_callable()(results)
+
+        assert not run_dir.exists()
+
+    def test_cleanup_keeps_other_run_dirs(self, tmp_path):
+        """Folders not referenced by the results stay intact."""
+        first = tmp_path / "dag_a" / "aa" / "run"
+        second = tmp_path / "dag_b" / "aa" / "run"
+        first_results = _make_run_files(first)
+        second_results = _make_run_files(second)
+
+        _get_cleanup_callable()(first_results)
+
+        assert not first.exists()
+        assert second.is_dir()
+        assert all(Path(r["path"]).is_file() for r in second_results)
+
+    def test_cleanup_removes_every_dir_in_results(self, tmp_path):
+        """Results spanning several folders remove each of them."""
+        first = tmp_path / "dag_a" / "aa" / "first"
+        second = tmp_path / "dag_a" / "aa" / "second"
+        results = _make_run_files(first) + _make_run_files(second)
+
+        _get_cleanup_callable()(results)
+
+        assert not first.exists()
+        assert not second.exists()
+
+    @pytest.mark.parametrize("results", [None, []])
+    def test_cleanup_without_results_does_nothing(self, results):
+        """A failed or empty collect leaves nothing to remove."""
+        cleanup = _get_cleanup_callable()
+
+        with patch("shutil.rmtree") as rmtree:
+            cleanup(results)
+
+        rmtree.assert_not_called()
+
+    def test_cleanup_ignores_missing_dir(self, tmp_path):
+        """A folder that no longer exists is skipped without an error."""
+        sibling = tmp_path / "dag_a" / "aa" / "other_run"
+        _make_run_files(sibling)
+        missing = tmp_path / "dag_a" / "aa" / "run" / "2026-01-01.json"
+
+        _get_cleanup_callable()([{"date": "2026-01-01", "path": str(missing)}])
+
+        assert sibling.is_dir()
+
+    def test_cleanup_runs_after_loads_and_also_after_failures(self):
+        """Running earlier would delete files while the uploads are still reading them."""
+        cleanup = _get_cleanup_task()
+
+        assert cleanup.trigger_rule == "all_done"
+        # upload_gcs must be direct: load_bq turns upstream_failed while other uploads still run.
+        assert {
+            "cabinet_aa.upload_gcs",
+            "cabinet_aa.load_bq",
+            "cabinet_aa.upload_s3",
+        } <= cleanup.upstream_task_ids
