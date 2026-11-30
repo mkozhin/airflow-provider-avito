@@ -14,6 +14,13 @@ from airflow_provider_avito.hooks.loki import LokiClient
 
 _OUTPUT_FORMATS = ("json", "csv")
 
+# Dots are kept so that DAGs "a.b" and "a_b" stay apart; the substitution only
+# matters for the "adhoc_<owner>" fallback of an operator without a DAG.
+_DAG_ID_SANITIZE_RE = re.compile(r"[^\w.-]")
+_RUN_ID_SANITIZE_RE = re.compile(r"[^\w-]")
+# The date comes from the API and names the file.
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
 
 class CallRecord(TypedDict):
     date: str
@@ -53,12 +60,37 @@ class AvitoCallsOperator(BaseOperator):
         self.add_snapshot_ts = add_snapshot_ts
         self.loki_conn_id = loki_conn_id
 
+    def _validate_dag_id(self) -> None:
+        """Raise ``ValueError`` for ``.``, ``..`` and a ``dag_id`` with a newline.
+
+        Airflow accepts a trailing newline, which would be sanitised to ``_`` and
+        land in the folder of another DAG.
+        """
+        if self.dag_id in (".", "..") or "\n" in self.dag_id:
+            raise ValueError(f"dag_id {self.dag_id!r} cannot be used as a directory name")
+
+    def _safe_dag_id(self) -> str:
+        """Return ``dag_id`` as a directory name; ``ValueError`` if it is rejected."""
+        self._validate_dag_id()
+        return _DAG_ID_SANITIZE_RE.sub("_", self.dag_id)
+
     def _build_path(self, run_id: str, date: str, account_id: str | None = None) -> str:
-        safe_run_id = re.sub(r"[^\w-]", "_", run_id)
+        """Return ``{base_dir}/{dag_id}/[{account_id}/]{run_id}/{date}.{ext}``.
+
+        ``run_id`` is unique only within one DAG, so ``dag_id`` keeps DAGs that
+        share ``base_dir`` and a schedule out of each other's folders.
+
+        A ``date`` other than ``YYYY-MM-DD`` raises ``ValueError``: path
+        separators in it would take the file out of the run folder.
+        """
+        if not _DATE_RE.fullmatch(date):
+            raise ValueError(f"date {date!r} is not YYYY-MM-DD")
+        safe_run_id = _RUN_ID_SANITIZE_RE.sub("_", run_id)
         ext = "json" if self.output_format == "json" else "csv"
+        dag_dir = os.path.join(self.base_dir, self._safe_dag_id())
         if account_id is not None:
-            return os.path.join(self.base_dir, account_id, safe_run_id, f"{date}.{ext}")
-        return os.path.join(self.base_dir, safe_run_id, f"{date}.{ext}")
+            return os.path.join(dag_dir, account_id, safe_run_id, f"{date}.{ext}")
+        return os.path.join(dag_dir, safe_run_id, f"{date}.{ext}")
 
     def _write(self, records: list[dict], path: str) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -94,6 +126,9 @@ class AvitoCallsOperator(BaseOperator):
         )
 
     def execute(self, context) -> list[CallRecord]:
+        # Fail before the slow, rate-limited fetch, and even when it finds no calls.
+        self._validate_dag_id()
+
         hook = AvitoHook(
             avito_conn_id=self.avito_conn_id,
             account_id=self.account_id,
@@ -114,8 +149,11 @@ class AvitoCallsOperator(BaseOperator):
         run_id = context["run_id"]
         result: list[CallRecord] = []
 
+        # All paths are built first, so that a bad date fails the task before any file is written.
+        paths = {date: self._build_path(run_id, date, self.account_id) for date in by_date}
+
         for date, records in sorted(by_date.items()):
-            path = self._build_path(run_id, date, self.account_id)
+            path = paths[date]
             if snapshot_ts and self.output_format == "json":
                 records = [{**row, "snapshot_ts": snapshot_ts} for row in records]
             self._write(records, path)

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from airflow import DAG
 
 from airflow_provider_avito.hooks.avito import AvitoHook, CALL_FIELDS
 from airflow_provider_avito.operators.calls import AvitoCallsOperator, _CSV_FIELDS
@@ -27,6 +28,15 @@ def _make_operator(**kwargs) -> AvitoCallsOperator:
     )
     defaults.update(kwargs)
     return AvitoCallsOperator(**defaults)
+
+
+def _rel_parts(path, base) -> list[str]:
+    """Return the segments of path below base."""
+    return os.path.relpath(path, str(base)).split(os.sep)
+
+
+def _make_dag(dag_id: str) -> DAG:
+    return DAG(dag_id=dag_id, schedule=None, start_date=datetime(2026, 1, 1))
 
 
 def _make_context(
@@ -217,30 +227,105 @@ def test_operator_invalid_format():
         _make_operator(output_format="xlsx")
 
 
-def test_operator_path_with_account_id(tmp_path):
-    op = _make_operator(base_dir=str(tmp_path), account_id="my_account")
-    record = _make_record("2026-06-01", 1)
+@pytest.mark.parametrize(
+    "account_id, tail",
+    [
+        (None, ["manual__2026", "2026-06-01.json"]),
+        ("my_account", ["my_account", "manual__2026", "2026-06-01.json"]),
+    ],
+)
+def test_operator_path_starts_with_dag_id(tmp_path, account_id, tail):
+    """The first segment after base_dir is dag_id, with and without an account."""
+    op = _make_operator(base_dir=str(tmp_path), account_id=account_id, dag=_make_dag("my.dag-id_1"))
 
-    with patch.object(AvitoHook, "get_calls", return_value=[record]):
+    with patch.object(AvitoHook, "get_calls", return_value=[_make_record("2026-06-01", 1)]):
         result = op.execute(_make_context(run_id="manual__2026"))
 
-    path = result[0]["path"]
-    assert "my_account" in path
+    parts = _rel_parts(result[0]["path"], tmp_path)
+    assert parts == ["my.dag-id_1", *tail]
 
 
-def test_operator_path_without_account_id(tmp_path):
-    op = _make_operator(base_dir=str(tmp_path), account_id=None)
-    record = _make_record("2026-06-01", 1)
+def test_operator_path_dotted_and_underscored_dag_ids_differ(tmp_path):
+    dotted = _make_operator(base_dir=str(tmp_path), dag=_make_dag("a.b"))
+    underscored = _make_operator(base_dir=str(tmp_path), dag=_make_dag("a_b"))
 
-    with patch.object(AvitoHook, "get_calls", return_value=[record]):
-        result = op.execute(_make_context())
+    dotted_dir = os.path.dirname(dotted._build_path("run", "2026-06-01"))
+    underscored_dir = os.path.dirname(underscored._build_path("run", "2026-06-01"))
 
-    path = result[0]["path"]
-    # Path should not contain an account segment (base_dir/safe_run_id/date.ext)
-    relative = os.path.relpath(path, str(tmp_path))
-    parts = relative.split(os.sep)
-    # Expect: safe_run_id / date.json — 2 parts, not 3
-    assert len(parts) == 2
+    assert dotted_dir != underscored_dir
+
+
+@pytest.mark.parametrize("dag_id", [".", "..", "reports\n"])
+def test_operator_path_rejects_unsafe_dag_ids(tmp_path, dag_id):
+    """All pass Airflow's validation but would escape or share a per-DAG folder."""
+    op = _make_operator(base_dir=str(tmp_path), dag=_make_dag(dag_id))
+
+    with pytest.raises(ValueError, match="dag_id"):
+        op._build_path("run", "2026-06-01")
+
+
+@pytest.mark.parametrize("dag_id", [".", "..", "reports\n"])
+def test_operator_execute_rejects_unsafe_dag_ids_before_fetch(tmp_path, dag_id):
+    """The check runs before any request, so it does not depend on there being calls."""
+    op = _make_operator(base_dir=str(tmp_path), dag=_make_dag(dag_id))
+
+    with patch("airflow_provider_avito.operators.calls.AvitoHook") as MockHook:
+        with pytest.raises(ValueError, match="dag_id"):
+            op.execute(_make_context())
+
+    MockHook.assert_not_called()
+
+
+@pytest.mark.parametrize("date", ["202/../../", "2026/06/01", "2026-06-01\n", ".."])
+def test_operator_path_rejects_malformed_date(tmp_path, date):
+    op = _make_operator(base_dir=str(tmp_path), dag=_make_dag("dag_a"))
+
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        op._build_path("run", date)
+
+
+def test_operator_execute_writes_nothing_when_a_date_is_malformed(tmp_path):
+    """"202/../../" passes the range filter of a decade-crossing range and sorts after valid dates."""
+    op = _make_operator(
+        base_dir=str(tmp_path), date_from="2019-12-01", date_to="2020-01-31", dag=_make_dag("dag_a")
+    )
+    records = [_make_record("2019-12-01", 1), _make_record("202/../../", 2)]
+
+    with patch.object(AvitoHook, "get_calls", return_value=records):
+        with pytest.raises(ValueError, match="YYYY-MM-DD"):
+            op.execute(_make_context())
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_operator_path_without_dag_uses_sanitized_adhoc_dag_id(tmp_path):
+    op = _make_operator(base_dir=str(tmp_path), owner="a b/c")
+
+    parts = _rel_parts(op._build_path("run", "2026-06-01"), tmp_path)
+
+    assert parts == ["adhoc_a_b_c", "run", "2026-06-01.json"]
+
+
+def test_operator_path_sanitizes_run_id(tmp_path):
+    op = _make_operator(base_dir=str(tmp_path), dag=_make_dag("dag_a"))
+
+    path = op._build_path("manual__2026-11-27T05:40:00.123+00:00", "2026-06-01")
+
+    parts = _rel_parts(path, tmp_path)
+    assert parts == ["dag_a", "manual__2026-11-27T05_40_00_123_00_00", "2026-06-01.json"]
+
+
+def test_operator_path_differs_between_dags_with_same_run_id(tmp_path):
+    """Regression: two DAGs sharing base_dir, account_id and run_id must not share a folder."""
+    run_id = "scheduled__2026-11-27T05:40:00+00:00"
+    paths = []
+    for dag_id in ("dag_a", "dag_b"):
+        op = _make_operator(base_dir=str(tmp_path), account_id="all", dag=_make_dag(dag_id))
+        with patch.object(AvitoHook, "get_calls", return_value=[_make_record("2026-06-01", 1)]):
+            paths.append(op.execute(_make_context(run_id=run_id))[0]["path"])
+
+    assert os.path.dirname(paths[0]) != os.path.dirname(paths[1])
+    assert all(os.path.exists(path) for path in paths)
 
 
 def test_csv_fields_match_mapped_record():
