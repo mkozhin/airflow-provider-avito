@@ -16,3 +16,6 @@ build/
 # Generated version file (setuptools-scm)
 airflow_provider_avito/_version.py
 /.claude/
+
+# revmux: per-review task directories (context and run artifacts)
+.revmux/tasks/
