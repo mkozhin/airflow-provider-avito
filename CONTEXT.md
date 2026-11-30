@@ -280,6 +280,7 @@ them.
 ## Error policies
 | Call-site | Policy |
 |---|---|
+| `AvitoCallsOperator.execute` | raises `ValueError` before any request for a `dag_id` of `.` or `..`, which would escape the per-DAG folder, or one containing a newline, which sanitizing would merge with another DAG's folder; `_build_path` raises the same, and also rejects a call date that is not `YYYY-MM-DD` before any file is written |
 | `get_accounts` | catch-all → return `[]` (callers must tolerate empty list) |
 | `_get_credentials` | raise `AirflowException` with a message containing `'client_id'` (missing creds) or the `account_id` value (not found / missing) |
 | `parse_connection` | never raises; logs WARNINGs for skipped entries |

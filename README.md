@@ -44,7 +44,7 @@ Authentication uses only the **Extra** field; `password` is ignored. In the sing
 
 Use `account_id` parameter on the operator to select which account to use.
 
-> **Note:** the `account_id` column stamped onto every output record is the record's provenance. In the multi-account form it **matches** the `account_id` selector you pass to the operator — the same value used to name file/GCS/S3 paths and BigQuery table suffixes (the example DAG uses `{BASE_DIR}/{account_id}/...` and `{BQ_TABLE}_{account_id}`). In the single-account form it is the connection's `login` (or `null` when `login` is empty).
+> **Note:** the `account_id` column stamped onto every output record is the record's provenance. In the multi-account form it **matches** the `account_id` selector you pass to the operator — the same value used to name file/GCS/S3 paths and BigQuery table suffixes (the example DAG uses `{BASE_DIR}/{dag_id}/{account_id}/...` and `{BQ_TABLE}_{account_id}`). In the single-account form it is the connection's `login` (or `null` when `login` is empty).
 
 ## Quick start
 
@@ -68,9 +68,46 @@ def avito_calls_example():
 avito_calls_example()
 ```
 
-The operator writes one JSONL (or CSV) file per date to `{base_dir}/{safe_run_id}/{date}.json` and returns a `list[dict]` with `{"date": ..., "path": ..., "snapshot_ts": ...}` entries (`snapshot_ts` is `None` unless `add_snapshot_ts=True`).
+The operator writes one JSONL (or CSV) file per date to `{base_dir}/{dag_id}/[{account_id}/]{run_id}/{date}.{ext}` and returns a `list[dict]` with `{"date": ..., "path": ..., "snapshot_ts": ...}` entries (`snapshot_ts` is `None` unless `add_snapshot_ts=True`).
+
+The segments of that path:
+
+- `dag_id` — `run_id` is unique only within one DAG, so this segment keeps DAGs that share `base_dir` and a schedule out of each other's folders. Dots are kept, so DAGs `a.b` and `a_b` stay apart; a `dag_id` of `.` or `..`, or one containing a newline, raises `ValueError`.
+- `account_id` — present only when the operator is given `account_id`, and used as is.
+- `run_id` — every character other than letters, digits, `_` and `-` is replaced with `_`, so runs whose IDs differ only in such characters (`manual.day` and `manual_day`) share a folder.
+- `date` — the first ten characters of the call's `startTime`. The hook compares them as strings with `date_from` and `date_to` and silently drops calls that fall outside the range or have no `startTime`, malformed values included. A value that passes this filter but is not `YYYY-MM-DD` raises `ValueError` before files are written.
+- `ext` — `json` or `csv`, following `output_format`.
+
+There is no `task_id` in the path: two `AvitoCallsOperator` tasks of one DAG with the same `base_dir` and `account_id` (or both without one) share a folder. Give them different `base_dir` values. There is no `map_index` either: the mapped instances of one `.expand()`-ed operator share a folder unless each gets its own `base_dir` or `account_id`, and files of the same date overwrite each other.
 
 **Plan for a slow task.** The `callsByTime` endpoint allows one request a minute. A full page is held for 62 s before the next one is asked for, and a 429 — or an error the API writes into an HTTP 200, see below — is retried at that same spacing, since the specification declares no `Retry-After` and the rate it declares is the only thing a pause can come from. A short page is followed by one more request, the one that confirms pagination is over, and that one goes out immediately. A page gives up after three retry pauses, 186 s, and the rare path through a token refresh doubles that to 372 s, because each of the two calls carries its own budget of attempts; retry pauses and the pause after a full page add up. On top of that sleep lie up to eight requests at a 30 s timeout, the token request itself and, with diagnostics on, the synchronous pushes to Loki, so **one page in the extreme case runs past ten minutes** — size `execution_timeout` for a run of many such pages (the example DAG allows two hours).
+
+### Removing the temporary files
+
+The operator does not delete its files. Take the folders to remove from the `path` values it returned instead of rebuilding the path by hand:
+
+```python
+import os
+import shutil
+
+from airflow.decorators import task
+
+@task(trigger_rule="all_done")
+def cleanup(results: list[dict] | None) -> None:
+    for run_dir in {os.path.dirname(r["path"]) for r in results or []}:
+        if os.path.isdir(run_dir):
+            shutil.rmtree(run_dir)
+
+# inside the DAG, with `collect = AvitoCallsOperator(...)`;
+# `upload` stands for whatever reads the files
+upload >> cleanup(collect.output)
+```
+
+Make `cleanup` run after every task that reads the files, as a direct downstream of each: when one mapped upload fails, a task that follows the uploads turns `upstream_failed` at once, and a `cleanup` waiting only for it would delete files the other uploads are still reading. With `trigger_rule="all_done"` it also runs after a failure; if `collect` itself failed, it returned nothing, `results` is `None` and nothing is removed — files it had already written stay on disk. The recipe is written for a non-mapped `collect`: the output of a mapped one is a list per instance, not a list of records.
+
+`cleanup` is a leaf task, and Airflow takes the DAG run state from leaf tasks: if it succeeds, the run is marked successful even when `collect` or `upload` failed, so alert on task failures (or add a final task that fails the run). After cleanup the files are gone: to repeat a failed upload, clear `collect` together with all its downstream tasks (the Downstream option of the Clear dialog). Clearing only `collect` and the failed upload is not enough: tasks in between that build the upload parameters (`make_*_params` in the example DAG) stay successful, so the upload can start with the old paths before `collect` has recreated the files.
+
+**Upgrading from 0.6.x (breaking).** Since 0.7.0 the local path has a `dag_id` segment right after `base_dir`. A cleanup that rebuilds the old path by hand either silently removes nothing (with an `isdir` check or `ignore_errors=True`) or fails with `FileNotFoundError`. Switch to the XCom-based version above before upgrading: it works with both layouts. See [CHANGELOG.md](https://github.com/mkozhin/airflow-provider-avito/blob/main/CHANGELOG.md) (in Russian).
 
 ### Failures, retries and the task log
 
@@ -101,7 +138,7 @@ Avito callsByTime: full page collected, waiting 62 s before offset=1000
 
 ### Snapshot versioning (`add_snapshot_ts`)
 
-By default, each DAG run writes to the same per-date path, so re-running the DAG overwrites previous output and any history of call-status changes is lost.
+The local path includes `run_id`, so by default a re-run of the same DAG run overwrites its local files, and other runs do not (except for the look-alike run IDs noted above). A downstream key built without anything run-specific — the example DAG's S3 key holds the prefix, `account_id` and the date — is overwritten by later runs, and the history of call-status changes is lost.
 
 Set `add_snapshot_ts=True` to inject `snapshot_ts` — the DAG run's `start_date` (actual wall-clock UTC start time of the run), formatted as `YYYY-MM-DDTHH:MM:SS` — into every JSON record and into the operator's returned `snapshot_ts` key. This lets a downstream task build a unique, non-overwriting path per run (e.g. an S3 key suffixed with the snapshot timestamp) and lets ClickHouse/Spark queries pick the latest snapshot or trace status history over time:
 
